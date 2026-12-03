@@ -367,6 +367,26 @@ enum Command {
     },
     /// 커스터마이즈 병합 — 병합 대기 원장(.merge-pending.json)의 신버전(.new)·보존본(.user)을 검토·해소
     #[command(name = "pack-merge")]
+    /// 완전 초기화 — 연습·사용 흔적을 휴지통으로 **격리**하고 설치 직후 상태로 되돌린다.
+    /// 지우지 않고 옮기며, 복구 지도를 남겨 `--undo` 로 되돌릴 수 있다.
+    #[command(name = "factory-reset")]
+    FactoryReset {
+        /// 쓰기 0 미리보기 — 격리·보존 계획만 보여 주고 아무것도 바꾸지 않는다.
+        #[arg(long)]
+        plan: bool,
+        /// 확인 문구 입력 생략(스크립트용). 대화식에선 문구를 정확히 쳐야 한다.
+        #[arg(long)]
+        yes: bool,
+        /// 라이선스 파일도 격리한다(기본 보존 — 구매물).
+        #[arg(long)]
+        purge_license: bool,
+        /// 직접 만든 오버레이(~/.EZERagent/local)도 격리한다(기본 보존).
+        #[arg(long)]
+        purge_local: bool,
+        /// 되돌리기 — 격리 폴더의 복구 지도로 원위치 복원.
+        #[arg(long, value_name = "TRASH_DIR")]
+        undo: Option<String>,
+    },
     /// 팩 상대경로의 소유권 등급(system|user|seed-once) 판정 — 스크립트·훅용 결정론 조회.
     /// 어떤 파일이 업데이트에 덮일지(system), 영구 보존되는지(user), 부재 시에만 시드되는지
     /// (seed-once)를 사람이 추측하지 않고 묻는 단일 창구다.
@@ -1921,6 +1941,9 @@ fn run(command: Command) -> i32 {
             return run_pack_update(from, manifest_url, dry_run);
         }
         Command::PackPlan { force } => return run_pack_plan(force),
+        Command::FactoryReset { plan, yes, purge_license, purge_local, undo } => {
+            return run_factory_reset(plan, yes, purge_license, purge_local, undo);
+        }
         Command::PackOwnership { rel, quiet } => return run_pack_ownership(&rel, quiet),
         Command::PackRollback { file, yes } => return run_pack_rollback(file, yes),
         Command::PackAdopt { rel, all, from, yes } => return run_pack_adopt(rel, all, from, yes),
@@ -7191,6 +7214,117 @@ fn run_pack_plan(force: bool) -> i32 {
 ///   diff3/--ai 3-way 병합(base=.pristine 조상) · --to-local(healed system 파일을 오버레이로 이동).
 /// system(healed) 파일은 rel 로 되쓰기 금지 — 다음 기동 install 이 다시 치유(P0-4)하므로
 /// 지원 경로는 to-local(스킬 shadowing)뿐임을 명시한다.
+/// 완전 초기화 — 격리·미리보기·되돌리기.
+///
+/// 안전장치 넷을 둔다. ①`--plan` 쓰기 0 미리보기, ②정확한 확인 문구(y/N 한 글자 금지),
+/// ③데몬 가동 중 거부(열린 파일을 옮기면 상태가 찢어진다), ④삭제 대신 격리 + 복구 지도.
+fn run_factory_reset(
+    plan_only: bool,
+    yes: bool,
+    purge_license: bool,
+    purge_local: bool,
+    undo: Option<String>,
+) -> i32 {
+    use EZERagent::factory_reset as fr;
+
+    if let Some(dir) = undo {
+        let dir = std::path::PathBuf::from(dir);
+        return match fr::undo(&dir) {
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+            Ok(rep) => {
+                for (from, to) in &rep.moved {
+                    println!("↩ {} → {}", from.display(), to.display());
+                }
+                for (p, why) in &rep.failed {
+                    println!("· 건너뜀 {} — {why}", p.display());
+                }
+                println!("\n{}건 복원 · {}건 건너뜀", rep.moved.len(), rep.failed.len());
+                0
+            }
+        };
+    }
+
+    let Some(roots) = fr::ResetRoots::live() else {
+        eprintln!("홈 디렉터리를 찾을 수 없어 초기화할 수 없습니다.");
+        return 1;
+    };
+    let opts = fr::ResetOptions { purge_license, purge_local };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let plan = fr::build_plan(&roots, &opts, now);
+
+    let q: Vec<_> = plan.quarantined().collect();
+    let k: Vec<_> = plan.kept().collect();
+    if q.is_empty() && k.is_empty() {
+        println!("초기화할 흔적이 없습니다 — 이미 설치 직후 상태입니다.");
+        return 0;
+    }
+    println!("격리 대상 {}건:", q.len());
+    for i in &q {
+        println!("  ✂ {}  — {}", i.path.display(), i.reason);
+    }
+    if !k.is_empty() {
+        println!("\n보존 {}건:", k.len());
+        for i in &k {
+            println!("  ○ {}  — {}", i.path.display(), i.reason);
+        }
+    }
+    println!("\n격리 위치: {}", plan.trash_dir.display());
+    println!("되돌리기: EZERagent factory-reset --undo {}", plan.trash_dir.display());
+
+    if plan_only {
+        println!("\n(--plan — 아무것도 바꾸지 않았습니다)");
+        return 0;
+    }
+
+    // ★가동 중 거부 — 데몬이 열고 있는 상태 파일을 옮기면 되돌려도 정합이 깨진다.
+    if connect_raw().is_ok() {
+        eprintln!(
+            "\n데몬이 가동 중입니다 — 초기화를 거부합니다.\n  \
+             먼저 완전히 종료하세요(앱 상단바 ⏻ 종료). 그 뒤 다시 실행하면 됩니다."
+        );
+        return 2;
+    }
+
+    if !yes {
+        use std::io::Write;
+        println!("\n이 동작은 위 전부를 휴지통으로 옮깁니다(삭제는 아닙니다).");
+        print!("계속하려면 정확히 '{}' 라고 입력하세요: ", fr::CONFIRM_PHRASE);
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        if fr::normalize_confirm_phrase(&line) != fr::CONFIRM_PHRASE {
+            println!("문구가 다릅니다 — 아무것도 바꾸지 않았습니다.");
+            return 1;
+        }
+    }
+
+    let rep = fr::execute_quarantine(&plan);
+    for (from, to) in &rep.moved {
+        println!("✂ {} → {}", from.display(), to.display());
+    }
+    for (p, why) in &rep.failed {
+        eprintln!("✗ {} — {why}", p.display());
+    }
+    println!(
+        "\n{}건 격리 · {}건 실패\n복구 지도: {}\n되돌리기: EZERagent factory-reset --undo {}",
+        rep.moved.len(),
+        rep.failed.len(),
+        rep.trash_dir.join("manifest.json").display(),
+        rep.trash_dir.display()
+    );
+    if rep.failed.is_empty() {
+        0
+    } else {
+        1
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 팩 복구 4종 (pack-ownership · pack-rollback · pack-adopt · pack-heal)
 //

@@ -12,6 +12,7 @@ pub mod pack;
 pub mod packsig;
 pub mod overrides;
 pub mod wire;
+pub mod factory_reset;
 #[cfg(target_os = "macos")]
 pub mod launchd;
 
