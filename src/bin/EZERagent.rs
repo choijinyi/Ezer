@@ -255,6 +255,21 @@ enum Command {
         #[arg(long)]
         reap: bool,
     },
+    /// 말로 팀 만들기(본부 대표 전용) — 오너와 정한 팀 이름·하는 일을 '팀 만들기 제안' 1건으로
+    /// 올린다. 만들기는 오너가 앱의 확인 창에서 원문을 보고 [만들기]를 누를 때만 일어난다
+    /// (제안자·건수·해소 권한은 데몬이 잠근다 — 사고 방지 층).
+    #[command(name = "team-propose")]
+    TeamPropose {
+        /// 팀 이름(표시명 · 40자 이내 · 한글 가능)
+        #[arg(long)]
+        name: String,
+        /// 하는 일(2000자 이내 · 오너와 정한 문장 그대로)
+        #[arg(long, conflicts_with = "purpose_file")]
+        purpose: Option<String>,
+        /// 하는 일을 적은 UTF-8 파일(긴 문장·여러 줄은 이쪽을 쓴다)
+        #[arg(long)]
+        purpose_file: Option<std::path::PathBuf>,
+    },
     /// 남의 **죽은** 좌석을 grace 없이 즉시 회수한다(master·cso 전용).
     /// close-surface는 자기 좌석만 닫을 수 있고, 데몬의 자동 회수는 역할 좌석에 60초 grace를 둔다.
     /// 그 사이 역할을 당장 넘겨야 할 때 쓰는 길. 살아있는 좌석은 거부된다(reap_denied).
@@ -1950,6 +1965,9 @@ fn run(command: Command) -> i32 {
         Command::PackPlan { force } => return run_pack_plan(force),
         Command::FactoryReset { plan, yes, purge_license, purge_local, undo } => {
             return run_factory_reset(plan, yes, purge_license, purge_local, undo);
+        }
+        Command::TeamPropose { name, purpose, purpose_file } => {
+            return run_team_propose(&name, purpose, purpose_file);
         }
         Command::PackOwnership { rel, quiet } => return run_pack_ownership(&rel, quiet),
         Command::PackRollback { file, yes } => return run_pack_rollback(file, yes),
@@ -7238,6 +7256,88 @@ fn run_pack_plan(force: bool) -> i32 {
 ///
 /// 안전장치 넷을 둔다. ①`--plan` 쓰기 0 미리보기, ②정확한 확인 문구(y/N 한 글자 금지),
 /// ③데몬 가동 중 거부(열린 파일을 옮기면 상태가 찢어진다), ④삭제 대신 격리 + 복구 지도.
+/// `--purpose` 또는 `--purpose-file` 에서 '하는 일' 원문을 읽는다(정규화는 team_spec::build 가 한다).
+/// BOM 은 떼어 낸다 — 메모장에서 저장한 파일이 '보이지 않는 문자' 검증에 걸려 거부되는 것은
+/// 사람이 이해할 수 없는 거부다. 파일 경로를 쓸 수 있게 한 이유는 긴 문장·여러 줄을 셸 인자로
+/// 넘기면 따옴표·줄바꿈 처리에서 글자가 바뀔 수 있기 때문이다(보인 내용 = 만든 내용).
+fn read_purpose(
+    purpose: Option<String>,
+    purpose_file: Option<std::path::PathBuf>,
+) -> Result<String, String> {
+    match (purpose, purpose_file) {
+        (Some(p), None) => Ok(p),
+        (None, Some(f)) => {
+            let b = std::fs::read(&f)
+                .map_err(|e| format!("하는 일 파일을 읽지 못했다({}): {e}", f.display()))?;
+            let t = String::from_utf8(b)
+                .map_err(|_| format!("{} 이(가) UTF-8 텍스트가 아니다", f.display()))?;
+            Ok(t.trim_start_matches('\u{feff}').to_string())
+        }
+        _ => Err("--purpose 또는 --purpose-file 중 하나로 하는 일을 적어라".into()),
+    }
+}
+
+/// 말로 팀 만들기 — 제안 1건을 올린다. **만드는 것이 아니라 올리는 것**이다.
+///
+/// exit 0 = 제안 등록 · 2 = 입력 잘못 · 3 = 데몬이 거부(잠금에 걸렸다) · 4 = 데몬이 구버전이라
+/// 제안을 스스로 거뒀다.
+///
+/// ★구버전 데몬 처리가 이 함수의 핵심 분기다. 잠금을 모르는 데몬은 제안을 그냥 받아 두는데,
+/// 그 상태로 남겨 두면 아무 좌석이나 그것을 allow 로 해소할 수 있다(= 오너 확인 없는 팀 생성).
+/// 그래서 응답의 team_gate 표지가 없으면 **스스로 거둔다**. 발행 좌석의 superseded 는 구 데몬에서도
+/// 통과한다(그쪽 자기승인 가드는 allow 만 막으므로).
+fn run_team_propose(
+    name: &str,
+    purpose: Option<String>,
+    purpose_file: Option<std::path::PathBuf>,
+) -> i32 {
+    let raw = match read_purpose(purpose, purpose_file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let entropy = now.subsec_nanos() ^ std::process::id().rotate_left(16);
+    let id = EZERagent::team_spec::new_id(now.as_secs(), entropy);
+    let spec = match EZERagent::team_spec::build(&id, name, &raw) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    let sid = EZERagent::env_compat(ENV_SURFACE_ID).and_then(|s| parse_surface_ref(&s));
+    match request("feed.push", EZERagent::team_spec::push_params(&spec, sid)) {
+        Ok(r) if EZERagent::team_spec::team_gate_ok(&r) => {
+            println!("{}", spec.id);
+            println!("팀 만들기 제안 등록: '{}' ({})", spec.display, spec.id);
+            println!("다음: 오너에게 \"제어 센터 승인 탭의 '팀 만들기 제안' 카드에서 내용을 확인하고 [만들기]를 눌러 주세요\"라고 한 줄로 전한다.");
+            println!("기다리지 마라(대기 루프·재시도·재제안 금지) — 할 일을 계속한다. 오너가 다시 말을 걸면 `EZERagent feed list` 의 {} 줄로 확인한다(pending=대기 · decision=deny=오너가 만들지 않기로 함).", spec.id);
+            println!("고쳐 올리려면 먼저 `EZERagent feed reply {} {}` 로 이 제안을 거둔다.", spec.id, EZERagent::team_spec::SUPERSEDED);
+            0
+        }
+        Ok(_) => {
+            let _ = request(
+                "feed.reply",
+                json!({"request_id": spec.id, "decision": EZERagent::team_spec::SUPERSEDED}),
+            );
+            eprintln!(
+                "error: 이 데몬은 팀 제안 잠금을 모르는 구버전이다 — 제안({})을 거뒀다. 앱을 다시 시작해 데몬을 갱신한 뒤 다시 제안하라",
+                spec.id
+            );
+            4
+        }
+        Err(e) => {
+            eprintln!("error: 팀 만들기 제안이 거부됐다: {e}");
+            3
+        }
+    }
+}
+
 fn run_factory_reset(
     plan_only: bool,
     yes: bool,
@@ -9397,6 +9497,51 @@ mod tests {
         assert!(worker2.contains("RSI-BODY-MARKER"), "worker-2(변형)에 RSI 미주입");
         assert!(!cso.contains("RSI-BODY-MARKER"), "cso에 RSI 오주입(대상 아님)");
         assert!(!reviewer.contains("RSI-BODY-MARKER"), "reviewer에 RSI 오주입(대상 아님)");
+    }
+
+    /// `team-propose` 의 '하는 일' 입력부. 긴 문장은 파일로 받는다 — 셸 인자로 넘기면 따옴표·
+    /// 줄바꿈 처리에서 글자가 바뀔 수 있고, 그러면 오너가 확인 창에서 보는 글자가 달라진다.
+    #[test]
+    fn team_propose_reads_purpose_from_arg_or_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "EZERagent-purpose-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        assert_eq!(read_purpose(Some("편집한다".into()), None).unwrap(), "편집한다");
+
+        // 둘 다 없으면 안내와 함께 거부(clap 이 둘 다 주는 경우는 conflicts_with 가 막는다).
+        let e = read_purpose(None, None).unwrap_err();
+        assert!(e.contains("--purpose"), "안내가 부족하다: {e}");
+        assert!(read_purpose(Some("x".into()), Some(dir.join("a.txt"))).is_err(), "둘 다 지정");
+
+        // 없는 파일 → 경로를 적어 거부.
+        let missing = dir.join("none.txt");
+        let e2 = read_purpose(None, Some(missing.clone())).unwrap_err();
+        assert!(e2.contains(&missing.display().to_string()), "경로가 없다: {e2}");
+
+        // BOM 은 떼어 낸다 — 메모장 저장 파일이 '보이지 않는 문자' 검증에 걸리면 사람이
+        // 이해할 수 없는 거부가 된다.
+        let bom = dir.join("bom.txt");
+        std::fs::write(&bom, "\u{feff}편집한다\n자막도 단다\n").expect("write");
+        let got = read_purpose(None, Some(bom)).unwrap();
+        assert!(!got.starts_with('\u{feff}'), "BOM 이 남았다: {got:?}");
+        assert!(
+            EZERagent::team_spec::build("tp-1-1", "편집팀", &got).is_ok(),
+            "BOM 파일에서 읽은 내용이 검증을 통과하지 못했다"
+        );
+
+        // UTF-8 아님 → 거부(바이트를 그대로 제안에 싣지 않는다).
+        let bin = dir.join("bin.txt");
+        std::fs::write(&bin, [0xff, 0xfe, 0x00]).expect("write");
+        assert!(read_purpose(None, Some(bin)).is_err(), "비 UTF-8 파일이 통과했다");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// ★불변식 박제 (절대지침 앵커1-b): 탭 타이틀 = "{role}-{agent} · {워크플로우 폴더명}".
