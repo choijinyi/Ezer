@@ -1214,14 +1214,28 @@ async fn feed_list(status: Option<String>) -> Result<Value, String> {
     rpc("feed.list", json!({"status": status})).await
 }
 
+/// ★오퍼레이터 토큰을 첨부하는 **유일한 지점**. 데몬이 기동마다 state_dir에 발급해 둔
+/// `operator.token`(unix 0600)을 매 호출 신선 재독해 붙인다 — 데몬 재시작으로 토큰이 바뀌어도
+/// 다음 [허용]이 바로 맞는다. 데몬은 이 값이 보관본과 일치할 때만 §3.2 자기승인 가드를 면제한다
+/// (GUI는 어떤 pane에도 귀속되지 않아 그 가드의 fail-closed 분기에 걸린다 — 토큰 없이는 오너가
+/// 에이전트의 승인 요청을 하나도 허용할 수 없다).
+/// ★첨부 범위를 넓히지 마라 — 공용 CLI는 어떤 경로에서도 이 키를 붙이지 않는다. 자동 경로가
+/// 이 키를 쓰기 시작하면 그만큼 자기승인 가드가 열린다.
+fn operator_token() -> Option<String> {
+    let path = EZERagent::state_dir(&default_socket()).join("operator.token");
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 #[tauri::command]
 async fn feed_reply(request_id: String, decision: String) -> Result<(), String> {
-    rpc(
-        "feed.reply",
-        json!({"request_id": request_id, "decision": decision}),
-    )
-    .await
-    .map(|_| ())
+    let mut params = json!({"request_id": request_id, "decision": decision});
+    if let Some(tok) = operator_token() {
+        params["operator_token"] = Value::String(tok);
+    }
+    rpc("feed.reply", params).await.map(|_| ())
 }
 
 /// Attach: 부서 소켓의 surface PTY 출력을 base64 이벤트로 webview에 스트리밍.

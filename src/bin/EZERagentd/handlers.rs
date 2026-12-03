@@ -168,6 +168,30 @@ pub fn glob_match(pattern: &str, value: &str) -> bool {
 
 /// T1-3 발신자 소속 surface 해석: peer pid의 조상 체인에서 surface 루트 pid를 찾는다.
 /// (EZERagent CLI 프로세스는 pane 셸의 자손이므로 조상 추적으로 소속 pane이 확정된다)
+/// 요청에 실린 `operator_token` 이 **이 데몬이 기동 시 발급한 값**과 일치하는가.
+/// 부재·불일치·데몬 미발급(None·빈 값) 전부 false = fail-closed.
+fn operator_token_ok(daemon: &Daemon, params: &Value) -> bool {
+    param_str(params, "operator_token")
+        .zip(daemon.operator_token.as_deref())
+        .map(|(t, d)| !d.is_empty() && ct_eq(&t, d))
+        .unwrap_or(false)
+}
+
+/// 조기반환 없는 바이트 비교. `t == d`는 첫 불일치에서 즉시 끊겨, 응답 지연이 "토큰이 몇
+/// 바이트까지 맞았는가"의 오라클이 될 수 있다. 길이는 비밀이 아니므로(발급값은 항상 32바이트
+/// hex = 64자) 길이 불일치는 즉시 false로 떨어뜨리고, 같은 길이끼리만 전 바이트를 누적 비교한다.
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn resolve_caller_surface(daemon: &Daemon, caller_pid: u32) -> Option<u64> {
     {
         let cache = daemon.caller_cache.lock().unwrap();
@@ -2003,15 +2027,27 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
             // resolve_caller_surface는 내부에서 surfaces 락을 잡으므로 위 임계영역 밖에서 호출한다.
             let caller_pgid = caller_pid.and_then(crate::state::pgid_of);
             let caller_sid = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
-            if crate::state::is_self_approval(
-                pub_pid,
-                pub_pgid,
-                pub_sid,
-                caller_pid,
-                caller_pgid,
-                caller_sid,
-                &decision,
-            ) && crate::state::deny_self_approve_policy()
+            // ★GUI 오퍼레이터 승인: GUI(Tauri 백엔드)가 state_dir의 operator.token을 읽어 첨부한
+            // 토큰이 데몬 보관본과 일치하면 §3.2 가드 검사 전체를 건너뛴다(정상 resolve 직행).
+            // GUI는 어떤 surface에도 귀속되지 않아(caller_sid=None) 위 가드의 '미귀속 외부 승인'
+            // fail-closed 분기에 걸려, pane이 올린 항목(=에이전트 승인 요청 전부)을 하나도 허용할
+            // 수 없었다 — 오너가 [허용]을 눌러도 self_approval_denied 였다. 토큰은 "오퍼레이터
+            // (사람) 세션" 증명이다(사고 방지용·M11 수준).
+            // 불일치·부재 = 아래 기존 판정 그대로(하위호환: 구 GUI+신 데몬=현행 동작).
+            // ★면제 범위를 넓히지 마라 — 이 키는 Tauri 백엔드 한 곳에서만 붙는다. CLI·워커가
+            // 붙이기 시작하면 자기승인 가드가 그만큼 열린다.
+            let operator_ok = operator_token_ok(daemon, &params);
+            if !operator_ok
+                && crate::state::is_self_approval(
+                    pub_pid,
+                    pub_pgid,
+                    pub_sid,
+                    caller_pid,
+                    caller_pgid,
+                    caller_sid,
+                    &decision,
+                )
+                && crate::state::deny_self_approve_policy()
             {
                 return Reply::Single(err_response(
                     &id,
@@ -6124,6 +6160,119 @@ mod tests {
         assert_eq!(r4["ok"], json!(true), "발행 pid 미상인데 자기승인 판정이 걸림: {r4}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 발견: 오너가 GUI 에서 에이전트의 승인 요청에 [허용]을 눌러도 데몬이
+    /// `self_approval_denied` 로 거부했다. §3.2 가드의 마지막 분기가 "pid 는 있는데 어떤 pane 에도
+    /// 귀속되지 않은 외부 승인"을 fail-closed 로 자기승인 취급하는데, GUI(Tauri 백엔드)가 바로 그
+    /// 모양이다 — 즉 pane 이 올린 항목(=에이전트 승인 요청 전부)을 오너가 하나도 해소할 수 없었다.
+    /// 오퍼레이터 토큰이 그 분기를 면제한다. 토큰 없이는 종전대로 거부돼야 한다(하위호환).
+    #[test]
+    fn operator_token_lets_owner_gui_approve_pane_published_item() {
+        let daemon = claim_daemon();
+        let token = daemon
+            .operator_token
+            .clone()
+            .expect("데몬이 기동 시 오퍼레이터 토큰을 발급해야 한다");
+        // 발행자 = pane(워커 좌석). 승인자 = pane 아닌 외부 프로세스(= GUI 모양).
+        let worker = make_surface(&daemon, Some("worker-1"));
+        let worker_pid = 993_401_u32;
+        bind_caller(&daemon, worker_pid, worker);
+        let gui_pid = 993_402_u32; // 어떤 surface 에도 귀속되지 않는다
+
+        let push = |rid: &str| {
+            let req = Request {
+                id: json!(1),
+                method: "feed.push".into(),
+                params: json!({"kind":"permission","title":"t","body":"b","request_id":rid}),
+            };
+            let Reply::Single(r) = dispatch(&daemon, req, Some(worker_pid)) else {
+                panic!("single expected");
+            };
+            assert_eq!(r["ok"], json!(true), "push 실패: {r}");
+        };
+        let reply = |rid: &str, extra: Value| -> Value {
+            let mut params = json!({"request_id": rid, "decision": "allow"});
+            if let Value::Object(m) = extra {
+                for (k, v) in m {
+                    params[k] = v;
+                }
+            }
+            let req = Request { id: json!(2), method: "feed.reply".into(), params };
+            let Reply::Single(r) = dispatch(&daemon, req, Some(gui_pid)) else {
+                panic!("single expected");
+            };
+            r
+        };
+
+        // ① 토큰 없음 → 종전 동작(거부). 이 줄이 고친 결함 그 자체다.
+        push("f_gui_notoken");
+        let r = reply("f_gui_notoken", json!({}));
+        assert_eq!(r["ok"], json!(false), "토큰 없는 외부 승인이 통과했다: {r}");
+        assert_eq!(r["error"]["code"], json!("self_approval_denied"));
+
+        // ② 올바른 토큰 → 면제(해소 성공).
+        let r2 = reply("f_gui_notoken", json!({"operator_token": token}));
+        assert_eq!(r2["ok"], json!(true), "오퍼레이터 토큰 승인이 거부됐다: {r2}");
+        assert!(
+            daemon.feed_items.lock().unwrap().iter()
+                .any(|i| i.request_id == "f_gui_notoken" && i.status != "pending"),
+            "통과했는데 항목이 해소되지 않았다"
+        );
+
+        // ③ 틀린 토큰 → 거부(면제 아님). 길이가 같은 값으로 바꿔 길이 검사만으로 걸리지 않게 한다.
+        push("f_gui_badtoken");
+        let bad: String = daemon.operator_token.as_deref().unwrap().chars()
+            .map(|c| if c == 'a' { 'b' } else { 'a' })
+            .collect();
+        let r3 = reply("f_gui_badtoken", json!({"operator_token": bad}));
+        assert_eq!(r3["ok"], json!(false), "틀린 토큰이 면제를 받았다: {r3}");
+        assert_eq!(r3["error"]["code"], json!("self_approval_denied"));
+
+        // ④ 빈 문자열 토큰 → 거부(데몬 미발급 상황을 위조해 통과하지 못한다).
+        let r4 = reply("f_gui_badtoken", json!({"operator_token": ""}));
+        assert_eq!(r4["ok"], json!(false), "빈 토큰이 면제를 받았다: {r4}");
+    }
+
+    /// 오퍼레이터 토큰은 **`operator_token` 키 전용**이다 — 다른 이름으로 실어 보내면 면제되지
+    /// 않는다. 키를 넓히면 그 키가 붙는 모든 자동 경로로 자기승인 가드가 함께 열린다.
+    #[test]
+    fn operator_token_exemption_is_keyed_to_its_own_param() {
+        let daemon = claim_daemon();
+        let token = daemon.operator_token.clone().expect("토큰 발급");
+        let worker = make_surface(&daemon, Some("worker-1"));
+        let worker_pid = 993_411_u32;
+        bind_caller(&daemon, worker_pid, worker);
+
+        let req = Request {
+            id: json!(1),
+            method: "feed.push".into(),
+            params: json!({"kind":"permission","title":"t","body":"b","request_id":"f_otherkey"}),
+        };
+        let Reply::Single(r) = dispatch(&daemon, req, Some(worker_pid)) else {
+            panic!("single expected")
+        };
+        assert_eq!(r["ok"], json!(true), "push 실패: {r}");
+
+        let req = Request {
+            id: json!(2),
+            method: "feed.reply".into(),
+            params: json!({"request_id":"f_otherkey","decision":"allow","owner_token":token}),
+        };
+        let Reply::Single(r2) = dispatch(&daemon, req, Some(993_412_u32)) else {
+            panic!("single expected")
+        };
+        assert_eq!(r2["ok"], json!(false), "다른 키로 실은 토큰이 면제를 받았다: {r2}");
+        assert_eq!(r2["error"]["code"], json!("self_approval_denied"));
+    }
+
+    #[test]
+    fn ct_eq_matches_only_identical_strings() {
+        assert!(ct_eq("abc", "abc"));
+        assert!(!ct_eq("abc", "abd"));
+        assert!(!ct_eq("abc", "abcd"), "길이 다름 → false");
+        assert!(!ct_eq("", "a"));
+        assert!(ct_eq("", ""), "빈 값끼리는 같다 — 빈 토큰 차단은 호출부가 한다");
     }
 
     // ─────────── ★W2a 좀비 차단(의도삭제=묘비) 회귀 가드 ───────────

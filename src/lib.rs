@@ -465,6 +465,43 @@ pub fn is_dept_socket(socket_path: &std::path::Path) -> bool {
         .any(|comp| comp.starts_with("EZERagent-dept-"))
 }
 
+/// Windows named pipe 경로(`\\.\pipe\<name>`)에서 `<name>` 슬러그를 추출한다(RC-13).
+/// 기본 데몬 `\\.\pipe\EZERagent` → `"EZERagent"`(호출자가 %LOCALAPPDATA%\EZERagent 루트로 매핑·기존 호환 유지),
+/// 부서 데몬 `\\.\pipe\EZERagent-dept-<n>` → `"EZERagent-dept-<n>"`(루트 하위 부서 고유 디렉토리).
+/// 순수 문자열 함수(전 OS 컴파일·mac서 테스트 가능). 역슬래시·슬래시 모두에서 마지막 컴포넌트를 취하고
+/// 파일시스템 안전 문자(영숫자·`-`·`_`)만 남긴다(부서명은 dept-N·카탈로그 키라 이미 안전 — 방어적 sanitize).
+pub fn pipe_slug(socket_path: &std::path::Path) -> String {
+    let s = socket_path.to_string_lossy();
+    let last = s.rsplit(|c| c == '\\' || c == '/').next().unwrap_or("");
+    last.chars()
+        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+        .collect()
+}
+
+/// 데몬의 영속 상태 디렉터리 — 소켓과 같은 곳(unix). Windows는 LOCALAPPDATA 하위.
+/// ★데몬(쓰기)과 앱(읽기)이 같은 파일을 가리켜야 하므로 정의처는 여기 하나다 —
+/// `operator.token` 처럼 두 프로세스가 주고받는 파일이 이 디렉터리에 놓인다.
+pub fn state_dir(socket_path: &std::path::Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+        let root = PathBuf::from(base).join("EZERagent");
+        let slug = pipe_slug(socket_path);
+        if slug.is_empty() || slug == "EZERagent" {
+            root // 기본 데몬 — 기존 경로 유지(호환)
+        } else {
+            root.join(slug) // 부서 데몬 — 슬러그별 격리 디렉토리
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        socket_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+}
+
 /// Parse a surface reference: "surface:31", "31", or 31 → 31.
 pub fn parse_surface_ref(s: &str) -> Option<u64> {
     let t = s.trim();
