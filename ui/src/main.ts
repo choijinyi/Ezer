@@ -13,6 +13,7 @@ import { deptPlaceholderLabel } from "./deptlabel";
 import { ccEffectiveZoom } from "./ccscale";
 import { clampWsbarWidth, clampWsbarFont, WSBAR_W_DEFAULT, WSBAR_FONT_STEP } from "./wsbar";
 import { composeFontFamily, FONT_CHOICES, ROLE_COLOR, roleDotColor } from "./appearance";
+import { TEAM_KIND, parseTeamBody, confirmText, cardSummary } from "./teamproposal";
 
 declare global {
   interface Window {
@@ -3191,9 +3192,53 @@ async function refreshFeed() {
     meta.textContent = `${item.kind} · ${item.request_id}` + (item.surface_id != null ? ` · surface:${item.surface_id}` : "");
     const body = document.createElement("div");
     body.className = "fi-body";
-    body.textContent = item.body;
+    // 팀 만들기 제안은 본문이 JSON 이라 그대로 보여 주면 오너가 읽을 수 없다 — 한 줄 요약으로
+    // 바꾸고, 전문은 확인 창이 띄운다. 판독에 실패하면(모르는 모양) 종전대로 원문을 보여 주고
+    // 만들기 경로로도 보내지 않는다(fail-closed).
+    const proposal = item.kind === TEAM_KIND ? parseTeamBody(item.body) : null;
+    body.textContent = proposal ? cardSummary(proposal) : item.body;
     el.append(title, meta, body);
-    if (item.status === "pending") {
+    if (item.status === "pending" && proposal) {
+      // ★[허용]으로 항목만 닫으면 팀은 서지 않는다. 그래서 허용 자리에 [확인 창 열기]를 둔다 —
+      // 확인 창의 [만들기]가 create_team_from_proposal(생성 → 성공 뒤 해소)을 부른다.
+      const actions = document.createElement("div");
+      actions.className = "fi-actions";
+      const openBtn = document.createElement("button");
+      openBtn.className = "allow";
+      openBtn.textContent = "확인 창 열기";
+      openBtn.addEventListener("click", async () => {
+        if (!(await confirmModal("이 팀을 만들까요?", confirmText(proposal), "만들기"))) return;
+        openBtn.disabled = true;
+        openBtn.textContent = "만드는 중…";
+        try {
+          await invoke("create_team_from_proposal", {
+            requestId: item.request_id,
+            body: item.body,
+          });
+          toast("system", "팀 만들기 완료", `'${proposal.display}' 팀이 섰습니다`);
+        } catch (e) {
+          // 조용히 삼키지 않는다 — 오너는 [만들기]를 눌렀고, 섰는지 안 섰는지 알아야 한다.
+          await confirmModal("팀을 만들지 못했습니다", String(e), "닫기");
+        } finally {
+          openBtn.disabled = false;
+          openBtn.textContent = "확인 창 열기";
+          refreshFeed();
+          refreshSidebarStatus();
+        }
+      });
+      actions.appendChild(openBtn);
+      // 만들지 않기로 하는 길은 남긴다(제안은 오너의 결정 대상이다).
+      const denyBtn = document.createElement("button");
+      denyBtn.className = "deny";
+      denyBtn.textContent = "만들지 않기";
+      denyBtn.addEventListener("click", async () => {
+        await invoke("feed_reply", { requestId: item.request_id, decision: "deny" }).catch(() => {});
+        refreshFeed();
+        refreshSidebarStatus();
+      });
+      actions.appendChild(denyBtn);
+      el.appendChild(actions);
+    } else if (item.status === "pending") {
       const actions = document.createElement("div");
       actions.className = "fi-actions";
       for (const [label, decision, cls] of [["Allow", "allow", "allow"], ["Deny", "deny", "deny"]] as const) {
