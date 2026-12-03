@@ -39,6 +39,7 @@ EZERagent status --json                               # 전 노드 1콜 스냅�
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_report.py"   # 진행% 결정론 산출 (5분 주기 주인님 보고)
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_route.py" --request "<요청>"  # 3단 사고 라우팅 (slow>deliberate>fast)
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_memory.py" add --type <t> --name <slug> --desc "..." --body "..."  # 장기기억 증류 (원자적·색인 동기 — MEMORY.md 손편집 금지)
+python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_prereg.py" seal <record.json>   # 사전등록 — 성공 기준을 일 시작 전에 봉인(재봉인 거부·사슬 검증). 끝난 뒤 기준을 고치는 길을 막는다
 EZERagent feed push --wait --title "..." --body "..." # 승인 요청 (0=allow 2=deny 3=timeout)
 EZERagent events --reconnect                          # push 구독 (폴링 금지)
 EZERagent run --scoped -- <서버명령>                  # 서버는 반드시 scoped로 (생명주기 강제 종료)
