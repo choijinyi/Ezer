@@ -127,31 +127,41 @@ def cmd_generate(a):
     return EXIT_OK
 
 
-def cmd_check(a):
+class ManifestError(Exception):
+    """매니페스트 자체를 쓸 수 없는 경우(부재·판독 실패·모양 위반). `code` 가 exit code 다."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def load_manifest(path):
+    """매니페스트를 판독한다. 쓸 수 없는 모양이면 ManifestError. 팩트체크 게이트도 이 함수를
+    쓴다 — 매니페스트 판독 규칙이 두 도구에서 갈라지지 않게 한 곳에 둔다."""
     try:
-        with open(a.manifest, encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             manifest = json.load(f)
-    except FileNotFoundError:
-        print(f"없음: {a.manifest}", file=sys.stderr)
-        return EXIT_NOTFOUND
+    except FileNotFoundError as e:
+        raise ManifestError(EXIT_NOTFOUND, f"없음: {path}") from e
     except json.JSONDecodeError as e:
-        print(f"오류: 매니페스트 JSON 판독 실패: {e}", file=sys.stderr)
-        return EXIT_USAGE
+        raise ManifestError(EXIT_USAGE, f"매니페스트 JSON 판독 실패: {e}") from e
     if not isinstance(manifest, dict):
-        print("오류: 매니페스트는 JSON 객체여야 한다", file=sys.stderr)
-        return EXIT_USAGE
+        raise ManifestError(EXIT_USAGE, "매니페스트는 JSON 객체여야 한다")
     files = manifest.get("files")
     if not isinstance(files, list) or not files:
-        print(
-            "실패(1): 매니페스트에 근거가 없다 — 근거 0건을 통과로 쓰는 공허한 게이트는 거부한다",
-            file=sys.stderr,
+        raise ManifestError(
+            EXIT_FAIL,
+            "매니페스트에 근거가 없다 — 근거 0건을 통과로 쓰는 공허한 게이트는 거부한다",
         )
-        return EXIT_FAIL
+    return manifest
 
+
+def verify_manifest(manifest):
+    """봉인과 실제 파일을 대조해 실패 목록 [(적힌 경로, 사유, 지금 해시)] 을 돌려준다."""
     failures = []
-    for ent in files:
+    for ent in manifest.get("files", []):
         if not isinstance(ent, dict):
-            failures.append(("(항목이 객체가 아니다)", "malformed", None))
+            failures.append(("(항목이 객체가 아니다)", "모양 위반", None))
             continue
         path = _resolve(ent)
         want = ent.get("sha256")
@@ -164,6 +174,27 @@ def cmd_check(a):
         got = _sha256_file(path)
         if got != want:
             failures.append((ent.get("path"), "내용이 바뀌었다", got))
+    return failures
+
+
+def manifest_declared_paths(manifest):
+    """매니페스트에 적힌 경로 집합(적힌 그대로 · 상대경로는 '/' 구분자)."""
+    return {
+        e["path"]
+        for e in manifest.get("files", [])
+        if isinstance(e, dict) and isinstance(e.get("path"), str)
+    }
+
+
+def cmd_check(a):
+    try:
+        manifest = load_manifest(a.manifest)
+    except ManifestError as e:
+        prefix = "실패(1)" if e.code == EXIT_FAIL else "오류"
+        print(f"{prefix}: {e}", file=sys.stderr)
+        return e.code
+    files = manifest["files"]
+    failures = verify_manifest(manifest)
     print(
         json.dumps(
             {

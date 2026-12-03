@@ -41,6 +41,7 @@ python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_route.py" --
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_memory.py" add --type <t> --name <slug> --desc "..." --body "..."  # 장기기억 증류 (원자적·색인 동기 — MEMORY.md 손편집 금지)
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_prereg.py" seal <record.json>   # 사전등록 — 성공 기준을 일 시작 전에 봉인(재봉인 거부·사슬 검증). 끝난 뒤 기준을 고치는 길을 막는다
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_evidence.py" generate --files <근거...> --out <m.json>   # 근거 매니페스트 — 인용 파일의 존재·SHA-256 봉인(check 로 뒤에 대조·fail-closed)
+python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_factcheck.py" check <보고서.md> --manifest <m.json>   # 주장 팩트체크 게이트 — [주장|판정|근거] 표. 근거 없는 통과·남은 미통과 차단(0 통과 2 차단 3 불완결)
 EZERagent feed push --wait --title "..." --body "..." # 승인 요청 (0=allow 2=deny 3=timeout)
 EZERagent events --reconnect                          # push 구독 (폴링 금지)
 EZERagent run --scoped -- <서버명령>                  # 서버는 반드시 scoped로 (생명주기 강제 종료)
