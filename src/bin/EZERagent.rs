@@ -367,6 +367,54 @@ enum Command {
     },
     /// 커스터마이즈 병합 — 병합 대기 원장(.merge-pending.json)의 신버전(.new)·보존본(.user)을 검토·해소
     #[command(name = "pack-merge")]
+    /// 팩 상대경로의 소유권 등급(system|user|seed-once) 판정 — 스크립트·훅용 결정론 조회.
+    /// 어떤 파일이 업데이트에 덮일지(system), 영구 보존되는지(user), 부재 시에만 시드되는지
+    /// (seed-once)를 사람이 추측하지 않고 묻는 단일 창구다.
+    #[command(name = "pack-ownership")]
+    PackOwnership {
+        /// 팩 상대경로(예: bin/EZERagent_learn.py, soul.md)
+        rel: String,
+        /// 등급 문자열만 출력(스크립트 소비용)
+        #[arg(long)]
+        quiet: bool,
+    },
+    /// 직전 설치 보존본(<pack>.prev)에서 파일 단위 복원 — 업데이트 직후 "잃었다" 순간의 원커맨드 되돌리기.
+    #[command(name = "pack-rollback")]
+    PackRollback {
+        /// 복원할 팩 상대경로. 생략 시 .prev 와 현재 팩의 차이 목록 표시
+        #[arg(long)]
+        file: Option<String>,
+        /// 확인 프롬프트 없이 적용
+        #[arg(long)]
+        yes: bool,
+    },
+    /// 치유로 파킹된 내 수정본(<rel>.user)을 팩 제자리로 복권 — 사건 복구 원클릭.
+    #[command(name = "pack-adopt")]
+    PackAdopt {
+        /// 대상 팩 상대경로(생략 + --all 부재 = 복권 가능 목록 표시)
+        rel: Option<String>,
+        /// 원장의 healed 전 항목 순회 복권
+        #[arg(long)]
+        all: bool,
+        /// 원장 밖 명시 소스 경로에서 복원(<rel> 필수 동반)
+        #[arg(long)]
+        from: Option<String>,
+        /// 확인 프롬프트 없이 적용
+        #[arg(long)]
+        yes: bool,
+    },
+    /// 명시 치유 — 드리프트한 system 파일을 내장본으로 복원(사용자본 .user 보존 선행).
+    #[command(name = "pack-heal")]
+    PackHeal {
+        /// 대상 팩 상대경로
+        rel: String,
+        /// 확인 프롬프트 없이 적용
+        #[arg(long)]
+        yes: bool,
+        /// 그 파일이 **없을 때만** 내장본으로 되살린다. 있으면 내용과 무관하게 아무것도 하지 않고 0.
+        #[arg(long = "missing-only")]
+        missing_only: bool,
+    },
     PackMerge {
         /// 대상 팩 상대경로(예: soul.md, directives/MASTER_DIRECTIVE.md). 생략 시 대기 목록 표시
         #[arg(long)]
@@ -1873,6 +1921,10 @@ fn run(command: Command) -> i32 {
             return run_pack_update(from, manifest_url, dry_run);
         }
         Command::PackPlan { force } => return run_pack_plan(force),
+        Command::PackOwnership { rel, quiet } => return run_pack_ownership(&rel, quiet),
+        Command::PackRollback { file, yes } => return run_pack_rollback(file, yes),
+        Command::PackAdopt { rel, all, from, yes } => return run_pack_adopt(rel, all, from, yes),
+        Command::PackHeal { rel, yes, missing_only } => return run_pack_heal(&rel, yes, missing_only),
         Command::PackMerge { file, take_new, keep_mine, ai, to_local, yes } => {
             return run_pack_merge(file, take_new, keep_mine, ai, to_local, yes);
         }
@@ -7139,6 +7191,300 @@ fn run_pack_plan(force: bool) -> i32 {
 ///   diff3/--ai 3-way 병합(base=.pristine 조상) · --to-local(healed system 파일을 오버레이로 이동).
 /// system(healed) 파일은 rel 로 되쓰기 금지 — 다음 기동 install 이 다시 치유(P0-4)하므로
 /// 지원 경로는 to-local(스킬 shadowing)뿐임을 명시한다.
+// ─────────────────────────────────────────────────────────────────────────────
+// 팩 복구 4종 (pack-ownership · pack-rollback · pack-adopt · pack-heal)
+//
+// 왜: 팩 업데이트는 이미 되돌릴 근거를 전부 남기고 있었다 — system 파일을 치유하기
+// 전에 사용자본을 `<rel>.user` 로 파킹하고(pack.rs decide_file_action), 교체 직전의
+// 팩 전체를 `<pack>.prev` 로 1세대 보존하며(pack_prev_dir), 마지막 vendor 원본을
+// `.pristine/` 에 미러한다. 그런데 **그 근거를 쓰는 명령이 없었다.** 사용자는 "업데이트가
+// 내 수정을 가져갔다"는 순간에 손으로 디렉터리를 뒤지는 수밖에 없었다. 이 넷이 그 창구다.
+//
+// pack-merge(기존)와의 분담: pack-merge 는 **업데이트가 만들어 둔 대기 항목**을 검토해
+// 해소한다(.new 채택/내 것 유지/3-way). 이 넷은 그 바깥의 복구 동사다 — 이미 지나간
+// 치유를 되돌리거나(adopt), 설치 전체를 한 세대 뒤로 돌리거나(rollback), 망가진 파일을
+// 내장본으로 되돌린다(heal). 겹치지 않는다.
+
+/// 팩 상대경로 안전 검증 — traversal·절대경로·빈 경로 거부. 복구 동사는 전부 사용자가 준
+/// 문자열로 팩 안의 파일을 지목하므로, 팩 밖을 건드리는 입력은 여기서 전부 막는다.
+fn pack_rel_ok(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel.starts_with('\\')
+        && !rel.contains("..")
+        && !rel.contains('\0')
+        && std::path::Path::new(rel).components().all(|c| {
+            matches!(c, std::path::Component::Normal(_))
+        })
+}
+
+/// 복구 동사 공용 확인 프롬프트. --yes 면 묻지 않는다.
+fn pack_confirm(yes: bool, prompt: &str) -> bool {
+    if yes {
+        return true;
+    }
+    use std::io::Write;
+    print!("{prompt} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    matches!(line.trim(), "y" | "Y" | "yes")
+}
+
+/// 소유권 등급 조회 — pack.rs 의 ownership() 단일 SOT 를 그대로 노출한다(판정 중복 금지).
+fn run_pack_ownership(rel: &str, quiet: bool) -> i32 {
+    if !pack_rel_ok(rel) {
+        eprintln!("잘못된 팩 상대경로: {rel:?}");
+        return 2;
+    }
+    let grade = match EZERagent::pack::ownership(rel) {
+        EZERagent::pack::Ownership::System => "system",
+        EZERagent::pack::Ownership::User => "user",
+        EZERagent::pack::Ownership::SeedOnce => "seed-once",
+    };
+    if quiet {
+        println!("{grade}");
+        return 0;
+    }
+    let why = match grade {
+        "system" => "임베드가 진실 — 업데이트가 덮어쓴다(수정본은 치유 전 .user 로 보존).",
+        "user" => "사용자 주권 — 업데이트가 덮지 않는다(신버전은 .new 로 병치).",
+        _ => "런타임 상태 — 부재 시에만 시드되고, 존재하면 force 여도 건드리지 않는다.",
+    };
+    println!("{rel}: {grade}\n  {why}");
+    0
+}
+
+/// `<pack>.prev` 에서 파일 단위 복원. file 생략 시 .prev 와 현재 팩의 차이 목록.
+fn run_pack_rollback(file: Option<String>, yes: bool) -> i32 {
+    let dir = EZERagent::pack::pack_dir();
+    let prev = EZERagent::pack::pack_prev_dir(&dir);
+    if !prev.is_dir() {
+        eprintln!(
+            "보존본 없음: {} — .prev 는 업데이트가 팩을 교체할 때 1세대만 생긴다(첫 설치 직후엔 없다).",
+            prev.display()
+        );
+        return 1;
+    }
+    let Some(rel) = file else {
+        // 목록 모드 — .prev 기준으로 걸어 현재 팩과 내용이 다른 것만 보인다.
+        let mut diffs: Vec<String> = Vec::new();
+        let mut stack = vec![prev.clone()];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                let Ok(r) = p.strip_prefix(&prev) else { continue };
+                let rel = r.to_string_lossy().replace('\\', "/");
+                // 내부 장부(.pristine/.merge-pending)는 복구 대상이 아니다.
+                if rel.starts_with('.') {
+                    continue;
+                }
+                let old = std::fs::read(&p).unwrap_or_default();
+                let now = std::fs::read(dir.join(&rel)).unwrap_or_default();
+                if old != now {
+                    diffs.push(rel);
+                }
+            }
+        }
+        diffs.sort();
+        if diffs.is_empty() {
+            println!("직전 보존본과 현재 팩이 같습니다 — 되돌릴 것이 없습니다.");
+            return 0;
+        }
+        println!("직전 설치({}) 대비 달라진 파일 {}건:", prev.display(), diffs.len());
+        for r in &diffs {
+            println!("  {r}");
+        }
+        println!("\n→ EZERagent pack-rollback --file <경로>");
+        return 0;
+    };
+    if !pack_rel_ok(&rel) {
+        eprintln!("잘못된 팩 상대경로: {rel:?}");
+        return 2;
+    }
+    let src = prev.join(&rel);
+    let Ok(body) = std::fs::read(&src) else {
+        eprintln!("보존본에 없음: {rel} — `EZERagent pack-rollback` 로 목록 확인");
+        return 1;
+    };
+    if !pack_confirm(yes, &format!("'{rel}' 을 직전 설치 보존본으로 되돌릴까요(현재 내용 폐기)?")) {
+        return 0;
+    }
+    let target = dir.join(&rel);
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(e) = EZERagent::pack::write_atomic(&target, &body) {
+        eprintln!("쓰기 실패: {e}");
+        return 1;
+    }
+    println!("✅ {rel} ← 직전 설치 보존본으로 복원");
+    0
+}
+
+/// 치유로 파킹된 `<rel>.user` 를 팩 제자리로 복권.
+fn run_pack_adopt(rel: Option<String>, all: bool, from: Option<String>, yes: bool) -> i32 {
+    let dir = EZERagent::pack::pack_dir();
+    let mut pending = EZERagent::pack::load_merge_pending(&dir);
+    // 복권 가능 = 원장에 healed 로 남아 있고 .user 사이드카가 실재하는 항목.
+    let candidates: Vec<String> = pending
+        .iter()
+        .filter(|(r, e)| {
+            e.get("kind").and_then(|v| v.as_str()) == Some("healed")
+                && dir.join(format!("{r}.user")).is_file()
+        })
+        .map(|(r, _)| r.clone())
+        .collect();
+
+    if rel.is_none() && !all {
+        if candidates.is_empty() {
+            println!("복권할 수정본 없음 — 치유로 파킹된 .user 보존본이 없습니다.");
+            return 0;
+        }
+        println!("복권 가능 {}건:", candidates.len());
+        for r in &candidates {
+            println!("  {r}  ← {r}.user");
+        }
+        println!("\n→ EZERagent pack-adopt <경로>   (전부: --all)");
+        return 0;
+    }
+
+    let targets: Vec<String> = if all {
+        candidates.clone()
+    } else {
+        let r = rel.clone().unwrap_or_default();
+        if !pack_rel_ok(&r) {
+            eprintln!("잘못된 팩 상대경로: {r:?}");
+            return 2;
+        }
+        vec![r]
+    };
+    if all && from.is_some() {
+        eprintln!("--all 과 --from 은 함께 쓸 수 없습니다(소스가 하나인데 대상이 여럿).");
+        return 2;
+    }
+
+    let mut done = 0usize;
+    for r in targets {
+        // 소스: --from 명시 > 원장 파킹본.
+        let src = match &from {
+            Some(f) => std::path::PathBuf::from(f),
+            None => dir.join(format!("{r}.user")),
+        };
+        let Ok(body) = std::fs::read(&src) else {
+            eprintln!("소스 없음: {} — 건너뜀", src.display());
+            continue;
+        };
+        if !pack_confirm(yes, &format!("'{r}' 을 내 수정본으로 되돌릴까요(현재 팩 내용 폐기)?")) {
+            continue;
+        }
+        let target = dir.join(&r);
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = EZERagent::pack::write_atomic(&target, &body) {
+            eprintln!("쓰기 실패({r}): {e}");
+            continue;
+        }
+        // 원장 해소 + 파킹본 정리 — pack-merge 의 resolve 와 같은 계약.
+        if from.is_none() {
+            pending.remove(&r);
+            let _ = std::fs::remove_file(dir.join(format!("{r}.user")));
+        }
+        println!("✅ {r} ← 내 수정본 복권");
+        done += 1;
+    }
+    if from.is_none() {
+        EZERagent::pack::save_merge_pending(&dir, &pending);
+    }
+    if done == 0 {
+        return 1;
+    }
+    0
+}
+
+/// 드리프트한 system 파일을 내장본으로 복원. 사용자본은 덮기 전에 `.user` 로 보존한다.
+fn run_pack_heal(rel: &str, yes: bool, missing_only: bool) -> i32 {
+    if !pack_rel_ok(rel) {
+        eprintln!("잘못된 팩 상대경로: {rel:?}");
+        return 2;
+    }
+    let dir = EZERagent::pack::pack_dir();
+    let Some(embed) = EZERagent::pack::PACK_ALL
+        .iter()
+        .find(|(r, _)| *r == rel)
+        .map(|(_, c)| *c)
+    else {
+        eprintln!("내장 팩에 없는 경로: {rel} — 치유의 진실원천이 없습니다.");
+        return 1;
+    };
+    // ★user·seed-once 는 치유 대상이 아니다. 그 등급의 존재 이유가 '덮지 않는다'이므로,
+    //   명시 명령이라도 여기서 덮으면 소유권 계약이 무너진다(되돌릴 길은 pack-rollback).
+    let grade = EZERagent::pack::ownership(rel);
+    if grade != EZERagent::pack::Ownership::System {
+        eprintln!(
+            "{rel} 은 system 소유가 아닙니다({:?}) — 치유 대상이 아닙니다.\n  \
+             내장 신버전을 보시려면: EZERagent pack-merge --file {rel}",
+            grade
+        );
+        return 2;
+    }
+    let target = dir.join(rel);
+    if missing_only {
+        if target.exists() {
+            return 0; // 있으면 내용과 무관하게 무동작 — 계약대로 조용히 0.
+        }
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = EZERagent::pack::write_atomic(&target, embed.as_bytes()) {
+            eprintln!("쓰기 실패: {e}");
+            return 1;
+        }
+        println!("✅ {rel} ← 부재해서 내장본으로 되살림");
+        return 0;
+    }
+    let current = std::fs::read_to_string(&target).ok();
+    if current.as_deref() == Some(embed) {
+        println!("{rel} 은 이미 내장본과 같습니다 — 할 일 없음.");
+        return 0;
+    }
+    if !pack_confirm(yes, &format!("'{rel}' 을 내장본으로 되돌릴까요(현재 내용은 {rel}.user 로 보존)?")) {
+        return 0;
+    }
+    // 파괴 0: 덮기 전에 현재본을 파킹하고 원장에 남긴다(설치 경로의 치유와 같은 계약).
+    if let Some(cur) = current {
+        let parked = dir.join(format!("{rel}.user"));
+        if let Some(parent) = parked.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = EZERagent::pack::write_atomic(&parked, cur.as_bytes()) {
+            eprintln!("사용자본 보존 실패 — 치유를 중단합니다: {e}");
+            return 1;
+        }
+        let mut pending = EZERagent::pack::load_merge_pending(&dir);
+        pending.insert(
+            rel.to_string(),
+            serde_json::json!({ "kind": "healed", "side": format!("{rel}.user") }),
+        );
+        EZERagent::pack::save_merge_pending(&dir, &pending);
+    }
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(e) = EZERagent::pack::write_atomic(&target, embed.as_bytes()) {
+        eprintln!("쓰기 실패: {e}");
+        return 1;
+    }
+    println!("✅ {rel} ← 내장본으로 치유(이전 내용은 {rel}.user · 되돌리기: EZERagent pack-adopt {rel})");
+    0
+}
+
 fn run_pack_merge(
     file: Option<String>,
     take_new: bool,
