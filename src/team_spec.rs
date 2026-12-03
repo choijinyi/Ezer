@@ -252,6 +252,92 @@ pub fn push_params(spec: &TeamSpec, surface_id: Option<u64>) -> Value {
     })
 }
 
+/// 같은 kind 의 대기(pending) 상한.
+pub const PENDING_MAX: usize = 1;
+/// [`WINDOW_SECS`] 안의 제안 상한(상태 무관 — 거둔 제안도 센다).
+pub const PER_WINDOW_MAX: usize = 3;
+/// 빈도 창(24시간).
+pub const WINDOW_SECS: f64 = 86_400.0;
+
+/// 이 잠금을 아는 데몬만 `feed.push` 응답에 붙이는 표지. CLI 는 이 표지가 없으면 상대가 잠금을
+/// 모르는 구버전 데몬이라고 보고 **스스로 제안을 거둬야 한다**(fail-closed) — 잠금 없는 데몬에
+/// 제안을 남겨 두면 아무 좌석이나 그것을 allow 로 해소할 수 있다.
+pub fn team_gate_ok(response: &Value) -> bool {
+    response["team_gate"].as_u64() == Some(1)
+}
+
+/// ① 제안자 판정 — 본부(base) 레인 ∧ 발행 좌석 역할 = `master`.
+///
+/// 부서 레인에서 받지 않는 이유: 팀을 만드는 결정은 조직 전체의 일이고, 부서 데몬의 피드는
+/// 오너의 확인 창과 연결돼 있지 않다. 팀장 자리는 "새 팀은 본부 대표 자리에서 만들 수 있습니다"
+/// 라고 안내만 한다.
+pub fn publisher_ok(is_dept_lane: bool, publisher_role: Option<&str>) -> Result<(), String> {
+    if is_dept_lane {
+        return Err("팀 만들기 제안은 본부 데몬에서만 받는다 — 새 팀은 본부 대표(master) 자리에서 만든다".into());
+    }
+    match publisher_role {
+        Some("master") => Ok(()),
+        Some(r) => Err(format!(
+            "팀 만들기 제안은 본부 대표(master) 자리에서만 올릴 수 있다(이 자리의 역할: {r})"
+        )),
+        None => Err("팀 만들기 제안은 본부 대표(master) 자리의 pane 안에서만 올릴 수 있다(발행 좌석을 확인하지 못했다)".into()),
+    }
+}
+
+/// ② 건수 판정 — `existing` = (kind, status, created_at) 전 항목. 대기 [`PENDING_MAX`]건 ·
+/// [`WINDOW_SECS`] 안 [`PER_WINDOW_MAX`]건(상태 무관 — 거둔 제안도 센다).
+///
+/// 상태 무관으로 세는 이유: 거둔 제안을 빼면 제안→거둠을 반복해 오너에게 카드를 무한히
+/// 들이밀 수 있다. 상한에 걸렸을 때의 거부 문구는 합법 경로를 함께 적는다.
+pub fn admit<'a, I>(existing: I, now: f64) -> Result<(), String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str, f64)>,
+{
+    let mut pending = 0usize;
+    let mut recent = 0usize;
+    for (kind, status, created_at) in existing {
+        if kind != KIND {
+            continue;
+        }
+        if status == "pending" {
+            pending += 1;
+        }
+        if now - created_at < WINDOW_SECS {
+            recent += 1;
+        }
+    }
+    if pending >= PENDING_MAX {
+        return Err(format!(
+            "대기 중인 팀 만들기 제안이 이미 {pending}건 있다 — 오너가 확인 창에서 처리할 때까지 기다리거나, 고쳐 올리려면 먼저 `EZERagent feed reply <id> {SUPERSEDED}` 로 자기 제안을 거둔다"
+        ));
+    }
+    if recent >= PER_WINDOW_MAX {
+        return Err(format!(
+            "24시간 안의 팀 만들기 제안이 이미 {recent}건이다(상한 {PER_WINDOW_MAX}) — 오너에게 사정을 말하고 나중에 다시 제안한다"
+        ));
+    }
+    Ok(())
+}
+
+/// ③ 해소 판정 — 오퍼레이터 토큰(오너 GUI)이면 어떤 결정이든, 아니면 **발행 좌석 자신의
+/// [`SUPERSEDED`]** 만.
+///
+/// 다른 좌석의 allow·deny 를 막는 이유: allow 는 오너 확인을 건너뛰고 팀을 만드는 길이 되고,
+/// deny 는 에이전트가 오너에게 가야 할 카드를 대신 소각하는 길이 된다. 제안한 자리에게는 자기
+/// 제안을 거둘 길만 남긴다(고쳐서 다시 올릴 수 있게).
+pub fn reply_allowed(
+    decision: &str,
+    operator_ok: bool,
+    caller_sid: Option<u64>,
+    publisher_sid: Option<u64>,
+) -> bool {
+    operator_ok
+        || (decision == SUPERSEDED && caller_sid.is_some() && caller_sid == publisher_sid)
+}
+
+/// 해소 거부 문구(에이전트에게 보인다 — 합법 경로를 함께 적는다).
+pub const REPLY_DENIED: &str = "팀 만들기 제안은 결정 대상이 아니다 — 오너가 앱의 확인 창에서 정한다. 제안한 대표 자리는 `superseded` 로 자기 제안을 거둘 수만 있다";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,5 +489,76 @@ mod tests {
         assert_eq!(p["wait"], json!(false), "제안은 자리를 붙잡아 두지 않는다");
         assert_eq!(p["surface_id"], json!(7));
         assert_eq!(parse_body(p["body"].as_str().unwrap()).unwrap(), s);
+    }
+
+    #[test]
+    fn publisher_gate_truth_table() {
+        assert!(publisher_ok(false, Some("master")).is_ok(), "본부 master → 통과");
+        assert!(publisher_ok(true, Some("master")).is_err(), "부서 레인은 master 라도 거부");
+        let e = publisher_ok(false, Some("worker-1")).unwrap_err();
+        assert!(e.contains("master") && e.contains("worker-1"), "안내가 부족하다: {e}");
+        assert!(publisher_ok(false, Some("cso")).is_err(), "cso 도 제안자는 아니다");
+        assert!(publisher_ok(false, None).is_err(), "좌석 미확인 → 거부(fail-closed)");
+    }
+
+    #[test]
+    fn admit_counts_pending_and_window() {
+        let now = 1_796_000_000.0;
+        assert!(admit([], now).is_ok(), "첫 제안");
+        // 대기 1건 → 막힌다.
+        let e = admit([(KIND, "pending", now - 10.0)], now).unwrap_err();
+        assert!(e.contains(SUPERSEDED), "거둘 길을 안내해야 한다: {e}");
+        // 해소된 제안 2건은 대기 상한에 걸리지 않는다.
+        assert!(
+            admit([(KIND, "resolved", now - 10.0), (KIND, "resolved", now - 20.0)], now).is_ok()
+        );
+        // 창 안 3건(상태 무관) → 막힌다. 제안→거둠 반복으로 카드를 무한히 들이밀지 못한다.
+        let three = [
+            (KIND, "resolved", now - 10.0),
+            (KIND, "resolved", now - 20.0),
+            (KIND, "resolved", now - 30.0),
+        ];
+        assert!(admit(three, now).is_err(), "24시간 3건 상한");
+        // 창 밖(24시간 지난) 항목은 세지 않는다.
+        let old = [
+            (KIND, "resolved", now - WINDOW_SECS - 1.0),
+            (KIND, "resolved", now - WINDOW_SECS - 2.0),
+            (KIND, "resolved", now - WINDOW_SECS - 3.0),
+        ];
+        assert!(admit(old, now).is_ok(), "창 밖은 세지 않는다");
+        // 다른 kind 는 세지 않는다 — 이 잠금은 이 kind 만 건드린다.
+        let others = [
+            ("permission", "pending", now - 10.0),
+            ("notification", "pending", now - 20.0),
+            ("permission", "pending", now - 30.0),
+        ];
+        assert!(admit(others, now).is_ok(), "다른 kind 가 상한을 먹었다");
+    }
+
+    #[test]
+    fn reply_gate_truth_table() {
+        // 오너 GUI(오퍼레이터 토큰) → 어떤 결정이든 통과.
+        assert!(reply_allowed("allow", true, None, Some(7)));
+        assert!(reply_allowed("deny", true, None, Some(7)));
+        // 발행 좌석 자신의 superseded → 통과(고쳐서 다시 올릴 길).
+        assert!(reply_allowed(SUPERSEDED, false, Some(7), Some(7)));
+        // 발행 좌석이라도 allow·deny 는 불가 — 오너 확인을 건너뛰는 길이 되므로.
+        assert!(!reply_allowed("allow", false, Some(7), Some(7)));
+        assert!(!reply_allowed("deny", false, Some(7), Some(7)));
+        // 다른 좌석의 superseded 는 불가 — 남의 카드를 대신 소각하지 못한다.
+        assert!(!reply_allowed(SUPERSEDED, false, Some(9), Some(7)));
+        // 좌석 미확인(토큰도 없음) → 전부 불가.
+        assert!(!reply_allowed(SUPERSEDED, false, None, Some(7)));
+        assert!(!reply_allowed(SUPERSEDED, false, Some(7), None));
+        assert!(!reply_allowed(SUPERSEDED, false, None, None), "둘 다 None 이 같다고 묶이지 않는다");
+    }
+
+    #[test]
+    fn team_gate_marker_is_fail_closed() {
+        assert!(team_gate_ok(&json!({"team_gate": 1})));
+        assert!(!team_gate_ok(&json!({})), "표지 없음 = 구버전 데몬");
+        assert!(!team_gate_ok(&json!({"team_gate": 0})));
+        assert!(!team_gate_ok(&json!({"team_gate": "1"})), "문자열은 표지가 아니다");
+        assert!(!team_gate_ok(&json!({"team_gate": true})));
     }
 }

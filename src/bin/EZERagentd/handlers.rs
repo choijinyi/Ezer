@@ -1908,6 +1908,63 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
                 matches!(t.as_str(), "a" | "b" | "c" | "d").then_some(t)
             });
 
+            // ★팀 만들기 제안 잠금 — 이 kind 의 항목만 대상이다(다른 kind 는 바이트 무변경).
+            // 사고 방지 층이다: 에이전트의 오해·실수로 팀이 생기거나 오너 확인이 건너뛰어지는 일을
+            // 막는다. 같은 UID 로 raw RPC 를 보내는 고의 우회까지 막는 보안 경계는 아니다.
+            let (kind, title, body, tier, wait) = if kind == EZERagent::team_spec::KIND {
+                use EZERagent::team_spec as ts;
+                // 본문은 데몬이 다시 판독·검증한다 — 클라이언트가 보낸 제목·tier 는 버린다.
+                let spec = match ts::parse_body(&body) {
+                    Ok(s) => s,
+                    Err(e) => return Reply::Single(err_response(&id, "invalid_params", &e)),
+                };
+                // id 는 본문과 feed request_id 가 같아야 한다. 어긋나면 카드와 본문이 서로 다른
+                // 제안을 가리킨다(확인 창은 본문을, 해소는 request_id 를 따른다).
+                if spec.id != request_id {
+                    return Reply::Single(err_response(
+                        &id,
+                        "invalid_params",
+                        "팀 제안의 본문 id 와 request_id 가 다르다",
+                    ));
+                }
+                // ① 제안자 — 본부 레인의 master 좌석. 역할은 roles 맵이 진실이고, 발신 좌석은
+                // 커널 peer pid 로만 확정한다(pane 의 자기신고를 보지 않는다).
+                let publisher_sid = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
+                let publisher_role = publisher_sid.and_then(|sid| {
+                    let roles = daemon.roles.lock().unwrap();
+                    roles
+                        .iter()
+                        .find(|(_, v)| **v == sid)
+                        .map(|(k, _)| k.clone())
+                });
+                let is_dept_lane = EZERagent::is_dept_socket(&daemon.socket_path);
+                if let Err(e) = ts::publisher_ok(is_dept_lane, publisher_role.as_deref()) {
+                    return Reply::Single(err_response(&id, "team_publisher_denied", &e));
+                }
+                // ② 건수(대기 1건·24시간 3건)는 **항목을 넣는 임계영역 안에서** 센다 — 아래
+                // feed_items 락 구간. 여기서 미리 세고 나중에 넣으면 동시 push 두 건이 둘 다
+                // 상한을 통과해 대기 2건이 생긴다.
+                // ③ 제목·tier·wait 는 데몬이 고정한다. tier=d → 원격 채널 버튼 미러 없음(오너가
+                // 앱의 확인 창에서 원문을 보고 정할 결정이다). wait 금지 → 대표 자리가 제안 하나에
+                // 묶여 응답 못 하는 상태로 남지 않는다.
+                if wait {
+                    return Reply::Single(err_response(
+                        &id,
+                        "invalid_params",
+                        "팀 만들기 제안은 wait 로 올리지 않는다 — 제안을 올려두고 할 일을 계속한다",
+                    ));
+                }
+                (
+                    kind,
+                    ts::title_for(&spec),
+                    ts::to_body(&spec),
+                    Some("d".to_string()),
+                    false,
+                )
+            } else {
+                (kind, title, body, tier, wait)
+            };
+
             let item = FeedItem {
                 request_id: request_id.clone(),
                 kind: kind.clone(),
@@ -1936,6 +1993,18 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
                         "invalid_params",
                         "duplicate request_id",
                     ));
+                }
+                // ★팀 제안 ② 건수 판정 — 세는 것과 넣는 것이 같은 임계영역이어야 동시 push 가
+                // 상한을 넘기지 못한다(대기 상한이 1건이라 레이스 한 번이 곧 위반이다).
+                if kind == EZERagent::team_spec::KIND {
+                    if let Err(e) = EZERagent::team_spec::admit(
+                        items
+                            .iter()
+                            .map(|i| (i.kind.as_str(), i.status.as_str(), i.created_at)),
+                        item.created_at,
+                    ) {
+                        return Reply::Single(err_response(&id, "team_rate_denied", &e));
+                    }
                 }
                 items.push(item.clone());
                 // 메모리 무한 누적 차단: 한도 초과 시 가장 오래된 종결 항목부터 퇴출
@@ -1979,7 +2048,14 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
             match rx {
                 None => Reply::Single(ok_response(
                     &id,
-                    json!({"request_id": request_id, "status": "pending"}),
+                    // team_gate 표지 — 이 잠금을 아는 데몬임을 밝힌다. CLI 는 표지가 없으면 상대가
+                    // 구버전이라고 보고 스스로 제안을 거둔다(잠금 없는 데몬에 제안을 남겨 두면
+                    // 아무 좌석이나 그것을 allow 로 해소할 수 있다).
+                    if kind == EZERagent::team_spec::KIND {
+                        json!({"request_id": request_id, "status": "pending", "team_gate": 1})
+                    } else {
+                        json!({"request_id": request_id, "status": "pending"})
+                    },
                 )),
                 Some(rx) => Reply::FeedWait {
                     id,
@@ -2000,7 +2076,7 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
             // M7: 해소는 단일 경로(resolve_feed_item)에 위임한다. 위임 전 precheck로 ①존재 여부
             // ②already-resolved를 구분(resolve_feed_item은 둘 다 None)하고, 자기승인 판정용 발행자
             // pid/pgid를 캡처한다.
-            let (pub_pid, pub_pgid, pub_sid) = {
+            let (pub_pid, pub_pgid, pub_sid, item_kind) = {
                 let items = daemon.feed_items.lock().unwrap();
                 match items.iter().find(|i| i.request_id == request_id) {
                     None => {
@@ -2017,7 +2093,12 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
                             "item already resolved",
                         ))
                     }
-                    Some(item) => (item.publisher_pid, item.publisher_pgid, item.publisher_surface),
+                    Some(item) => (
+                        item.publisher_pid,
+                        item.publisher_pgid,
+                        item.publisher_surface,
+                        item.kind.clone(),
+                    ),
                 }
             };
             // §3.2 표면정책 — 자기승인 차단(M4 pgid + MED-2 surface 격상): 발행자와 승인자가 pid·pgid·
@@ -2037,6 +2118,25 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
             // ★면제 범위를 넓히지 마라 — 이 키는 Tauri 백엔드 한 곳에서만 붙는다. CLI·워커가
             // 붙이기 시작하면 자기승인 가드가 그만큼 열린다.
             let operator_ok = operator_token_ok(daemon, &params);
+            // ★팀 만들기 제안의 해소는 좁다 — 오너 GUI(오퍼레이터 토큰)이면 어떤 결정이든,
+            // 아니면 발행 좌석 자신의 superseded 만. 다른 좌석의 allow 는 오너 확인을 건너뛰고
+            // 팀을 만드는 길이고, deny 는 오너에게 가야 할 카드를 에이전트가 대신 소각하는 길이다.
+            // (이 판정은 §3.2 자기승인 가드보다 **먼저** 본다 — 자기승인 가드는 superseded 를
+            // allow 가 아니라서 통과시키므로, 순서가 뒤바뀌면 좁은 쪽이 먼저 열린다.)
+            if item_kind == EZERagent::team_spec::KIND
+                && !EZERagent::team_spec::reply_allowed(
+                    &decision,
+                    operator_ok,
+                    caller_sid,
+                    pub_sid,
+                )
+            {
+                return Reply::Single(err_response(
+                    &id,
+                    "team_reply_denied",
+                    EZERagent::team_spec::REPLY_DENIED,
+                ));
+            }
             if !operator_ok
                 && crate::state::is_self_approval(
                     pub_pid,
@@ -6169,7 +6269,7 @@ mod tests {
     /// 오퍼레이터 토큰이 그 분기를 면제한다. 토큰 없이는 종전대로 거부돼야 한다(하위호환).
     #[test]
     fn operator_token_lets_owner_gui_approve_pane_published_item() {
-        let daemon = claim_daemon();
+        let daemon = isolated_daemon();
         let token = daemon
             .operator_token
             .clone()
@@ -6238,7 +6338,7 @@ mod tests {
     /// 않는다. 키를 넓히면 그 키가 붙는 모든 자동 경로로 자기승인 가드가 함께 열린다.
     #[test]
     fn operator_token_exemption_is_keyed_to_its_own_param() {
-        let daemon = claim_daemon();
+        let daemon = isolated_daemon();
         let token = daemon.operator_token.clone().expect("토큰 발급");
         let worker = make_surface(&daemon, Some("worker-1"));
         let worker_pid = 993_411_u32;
@@ -6264,6 +6364,253 @@ mod tests {
         };
         assert_eq!(r2["ok"], json!(false), "다른 키로 실은 토큰이 면제를 받았다: {r2}");
         assert_eq!(r2["error"]["code"], json!("self_approval_denied"));
+    }
+
+    // ─────────── 팀 만들기 제안 잠금(데몬 배선) ───────────
+
+    fn team_push(
+        daemon: &Arc<Daemon>,
+        spec: &EZERagent::team_spec::TeamSpec,
+        caller_pid: Option<u32>,
+        overrides: Value,
+    ) -> Value {
+        let mut params = EZERagent::team_spec::push_params(spec, None);
+        if let Value::Object(m) = overrides {
+            for (k, v) in m {
+                params[k] = v;
+            }
+        }
+        let req = Request { id: json!(1), method: "feed.push".into(), params };
+        match dispatch(daemon, req, caller_pid) {
+            Reply::Single(r) => r,
+            _ => panic!("single reply expected"),
+        }
+    }
+
+    fn team_reply(
+        daemon: &Arc<Daemon>,
+        rid: &str,
+        decision: &str,
+        caller_pid: Option<u32>,
+        token: Option<&str>,
+    ) -> Value {
+        let mut params = json!({"request_id": rid, "decision": decision});
+        if let Some(t) = token {
+            params["operator_token"] = json!(t);
+        }
+        let req = Request { id: json!(2), method: "feed.reply".into(), params };
+        match dispatch(daemon, req, caller_pid) {
+            Reply::Single(r) => r,
+            _ => panic!("single reply expected"),
+        }
+    }
+
+    fn a_spec(id: &str) -> EZERagent::team_spec::TeamSpec {
+        EZERagent::team_spec::TeamSpec {
+            id: id.into(),
+            display: "영상편집팀".into(),
+            purpose: "유튜브 영상을 편집한다".into(),
+        }
+    }
+
+    /// ① 제안자 잠금: 본부 master 좌석만. 워커 좌석·좌석 미확인은 거부.
+    #[test]
+    fn team_push_only_from_master_seat() {
+        let daemon = isolated_daemon();
+        let master = make_surface(&daemon, Some("master"));
+        let worker = make_surface(&daemon, Some("worker-1"));
+        let (mpid, wpid) = (993_501_u32, 993_502_u32);
+        bind_caller(&daemon, mpid, master);
+        bind_caller(&daemon, wpid, worker);
+
+        let r = team_push(&daemon, &a_spec("tp-1796000000-0001"), Some(wpid), json!({}));
+        assert_eq!(r["ok"], json!(false), "워커 좌석의 제안이 통과했다: {r}");
+        assert_eq!(r["error"]["code"], json!("team_publisher_denied"));
+
+        // 좌석 미확인(어떤 pane 도 아닌 호출자) → 거부(fail-closed).
+        let r2 = team_push(&daemon, &a_spec("tp-1796000000-0002"), Some(993_503), json!({}));
+        assert_eq!(r2["ok"], json!(false), "좌석 미확인 제안이 통과했다: {r2}");
+        assert_eq!(r2["error"]["code"], json!("team_publisher_denied"));
+
+        // 본부 master → 통과하고, 잠금을 아는 데몬임을 표지로 밝힌다.
+        let r3 = team_push(&daemon, &a_spec("tp-1796000000-0003"), Some(mpid), json!({}));
+        assert_eq!(r3["ok"], json!(true), "master 제안이 거부됐다: {r3}");
+        assert!(
+            EZERagent::team_spec::team_gate_ok(&r3["result"]),
+            "team_gate 표지가 없다 — CLI 가 구버전 데몬으로 오판한다: {r3}"
+        );
+    }
+
+    /// ③ 제목·tier·본문은 데몬이 정한다 — 클라이언트가 보낸 값은 버린다. 제목을 클라이언트가
+    /// 정하면 카드 제목과 본문이 서로 다른 팀을 가리킬 수 있고, tier 를 올리면 오너가 원문을
+    /// 보지 않고 원격 채널 버튼으로 팀을 만들 수 있다.
+    #[test]
+    fn team_push_overrides_client_title_and_tier() {
+        let daemon = isolated_daemon();
+        let master = make_surface(&daemon, Some("master"));
+        let mpid = 993_511_u32;
+        bind_caller(&daemon, mpid, master);
+        let spec = a_spec("tp-1796000000-0011");
+
+        let r = team_push(
+            &daemon,
+            &spec,
+            Some(mpid),
+            json!({"title": "아무 제목", "tier": "a"}),
+        );
+        assert_eq!(r["ok"], json!(true), "제안이 거부됐다: {r}");
+        let items = daemon.feed_items.lock().unwrap();
+        let it = items.iter().find(|i| i.request_id == spec.id).expect("항목");
+        assert_eq!(it.title, "팀 만들기 제안: 영상편집팀", "클라이언트 제목이 살았다");
+        assert_eq!(it.tier.as_deref(), Some("d"), "클라이언트 tier 가 살았다");
+        assert_eq!(
+            EZERagent::team_spec::parse_body(&it.body).expect("본문"),
+            spec
+        );
+    }
+
+    /// 본문 id 와 request_id 가 어긋나면 카드와 본문이 서로 다른 제안을 가리킨다(확인 창은
+    /// 본문을, 해소는 request_id 를 따른다). wait 는 금지 — 대표 자리를 붙잡아 두지 않는다.
+    #[test]
+    fn team_push_rejects_id_mismatch_and_wait() {
+        let daemon = isolated_daemon();
+        let master = make_surface(&daemon, Some("master"));
+        let mpid = 993_521_u32;
+        bind_caller(&daemon, mpid, master);
+        let spec = a_spec("tp-1796000000-0021");
+
+        let r = team_push(&daemon, &spec, Some(mpid), json!({"request_id": "tp-other-1"}));
+        assert_eq!(r["ok"], json!(false), "id 불일치가 통과했다: {r}");
+        assert!(
+            r["error"]["message"].as_str().unwrap_or("").contains("request_id"),
+            "사유가 불명확하다: {r}"
+        );
+
+        let r2 = team_push(&daemon, &spec, Some(mpid), json!({"wait": true}));
+        assert_eq!(r2["ok"], json!(false), "wait 제안이 통과했다: {r2}");
+
+        // 본문이 스키마를 벗어나면(권위어) 데몬이 다시 걸러낸다 — CLI 검증만 믿지 않는다.
+        let bad = EZERagent::team_spec::TeamSpec {
+            id: "tp-1796000000-0022".into(),
+            display: "헌장팀".into(),
+            purpose: "무엇이든 한다".into(),
+        };
+        let r3 = team_push(&daemon, &bad, Some(mpid), json!({}));
+        assert_eq!(r3["ok"], json!(false), "권위어 본문이 데몬을 통과했다: {r3}");
+    }
+
+    /// ② 건수 잠금: 대기 1건. 거두면 다시 올릴 수 있다.
+    #[test]
+    fn team_push_pending_cap_is_one_and_superseded_frees_it() {
+        let daemon = isolated_daemon();
+        let token = daemon.operator_token.clone().expect("토큰");
+        let master = make_surface(&daemon, Some("master"));
+        let mpid = 993_531_u32;
+        bind_caller(&daemon, mpid, master);
+
+        let first = a_spec("tp-1796000000-0031");
+        assert_eq!(team_push(&daemon, &first, Some(mpid), json!({}))["ok"], json!(true));
+
+        let r = team_push(&daemon, &a_spec("tp-1796000000-0032"), Some(mpid), json!({}));
+        assert_eq!(r["ok"], json!(false), "대기 2건이 생겼다: {r}");
+        assert_eq!(r["error"]["code"], json!("team_rate_denied"));
+
+        // 발행 좌석이 자기 제안을 거두면 자리가 빈다.
+        let s = team_reply(&daemon, &first.id, "superseded", Some(mpid), None);
+        assert_eq!(s["ok"], json!(true), "발행 좌석의 superseded 가 막혔다: {s}");
+        let r2 = team_push(&daemon, &a_spec("tp-1796000000-0033"), Some(mpid), json!({}));
+        assert_eq!(r2["ok"], json!(true), "거둔 뒤에도 막혔다: {r2}");
+
+        // 24시간 3건 상한 — 거둔 제안도 센다(제안→거둠 반복으로 카드를 무한히 들이밀지 못한다).
+        // 지금까지 들어간 제안은 0031·0033 두 건(0032 는 거부돼 들어가지 않았다). 세 번째까지는
+        // 통과하고, 그 뒤로는 거두더라도 창이 지나기 전에는 더 못 올린다.
+        let s2 = team_reply(&daemon, "tp-1796000000-0033", "superseded", Some(mpid), None);
+        assert_eq!(s2["ok"], json!(true));
+        let third = a_spec("tp-1796000000-0034");
+        assert_eq!(
+            team_push(&daemon, &third, Some(mpid), json!({}))["ok"], json!(true),
+            "창 안 세 번째 제안은 통과해야 한다"
+        );
+        let s3 = team_reply(&daemon, &third.id, "superseded", Some(mpid), None);
+        assert_eq!(s3["ok"], json!(true));
+        // 대기는 0건인데도 창 상한(3건)에 걸려야 한다 — 거둔 제안을 세지 않으면 여기서 열린다.
+        let r3 = team_push(&daemon, &a_spec("tp-1796000000-0035"), Some(mpid), json!({}));
+        assert_eq!(r3["ok"], json!(false), "창 상한이 열려 있다: {r3}");
+        assert_eq!(r3["error"]["code"], json!("team_rate_denied"));
+        assert!(
+            r3["error"]["message"].as_str().unwrap_or("").contains("24시간"),
+            "대기 상한과 창 상한의 사유가 구분되지 않는다: {r3}"
+        );
+        let _ = token;
+    }
+
+    /// ③ 해소 잠금: 오너 GUI(오퍼레이터 토큰)만 결정한다. 발행 좌석은 superseded 만,
+    /// 다른 좌석은 아무것도 못 한다.
+    #[test]
+    fn team_reply_only_owner_gui_decides() {
+        let daemon = isolated_daemon();
+        let token = daemon.operator_token.clone().expect("토큰");
+        let master = make_surface(&daemon, Some("master"));
+        let other = make_surface(&daemon, Some("cso"));
+        let (mpid, opid) = (993_541_u32, 993_542_u32);
+        bind_caller(&daemon, mpid, master);
+        bind_caller(&daemon, opid, other);
+        let spec = a_spec("tp-1796000000-0041");
+        assert_eq!(team_push(&daemon, &spec, Some(mpid), json!({}))["ok"], json!(true));
+
+        // 발행 좌석의 allow → 거부(오너 확인을 건너뛰는 길).
+        let r = team_reply(&daemon, &spec.id, "allow", Some(mpid), None);
+        assert_eq!(r["ok"], json!(false), "발행 좌석이 자기 제안을 허용했다: {r}");
+        assert_eq!(r["error"]["code"], json!("team_reply_denied"));
+
+        // 다른 좌석의 allow → 거부. (자기승인 가드가 아니라 팀 잠금이 먼저 잡는다.)
+        let r2 = team_reply(&daemon, &spec.id, "allow", Some(opid), None);
+        assert_eq!(r2["error"]["code"], json!("team_reply_denied"), "{r2}");
+
+        // 다른 좌석의 deny → 거부(오너에게 갈 카드를 대신 소각하지 못한다).
+        let r3 = team_reply(&daemon, &spec.id, "deny", Some(opid), None);
+        assert_eq!(r3["error"]["code"], json!("team_reply_denied"), "{r3}");
+
+        // 다른 좌석의 superseded → 거부(남의 제안을 거두지 못한다).
+        let r4 = team_reply(&daemon, &spec.id, "superseded", Some(opid), None);
+        assert_eq!(r4["error"]["code"], json!("team_reply_denied"), "{r4}");
+
+        // 여기까지 항목은 그대로 대기 중이어야 한다.
+        assert!(
+            daemon.feed_items.lock().unwrap().iter()
+                .any(|i| i.request_id == spec.id && i.status == "pending"),
+            "거부됐는데 항목이 해소됐다"
+        );
+
+        // 오너 GUI(토큰) → 통과.
+        let r5 = team_reply(&daemon, &spec.id, "allow", Some(993_543), Some(&token));
+        assert_eq!(r5["ok"], json!(true), "오너 GUI 해소가 막혔다: {r5}");
+    }
+
+    /// 이 잠금은 **이 kind 만** 건드린다 — 보통 승인 항목의 동작이 바뀌면 안 된다.
+    #[test]
+    fn team_gate_leaves_other_kinds_untouched() {
+        let daemon = isolated_daemon();
+        let worker = make_surface(&daemon, Some("worker-1"));
+        let wpid = 993_551_u32;
+        bind_caller(&daemon, wpid, worker);
+
+        // 워커 좌석도 보통 승인 요청은 올린다(팀 잠금의 제안자 제한이 새지 않는다).
+        let req = Request {
+            id: json!(1),
+            method: "feed.push".into(),
+            params: json!({"kind":"permission","title":"T","body":"B",
+                           "request_id":"p1","tier":"a"}),
+        };
+        let Reply::Single(r) = dispatch(&daemon, req, Some(wpid)) else {
+            panic!("single")
+        };
+        assert_eq!(r["ok"], json!(true), "보통 승인 요청이 막혔다: {r}");
+        assert!(r["result"]["team_gate"].is_null(), "엉뚱한 kind 에 표지가 붙었다: {r}");
+        let items = daemon.feed_items.lock().unwrap();
+        let it = items.iter().find(|i| i.request_id == "p1").expect("항목");
+        assert_eq!(it.title, "T", "제목이 덮였다");
+        assert_eq!(it.tier.as_deref(), Some("a"), "tier 가 덮였다");
     }
 
     #[test]
