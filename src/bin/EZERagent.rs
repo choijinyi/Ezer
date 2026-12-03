@@ -255,6 +255,13 @@ enum Command {
         #[arg(long)]
         reap: bool,
     },
+    /// 남의 **죽은** 좌석을 grace 없이 즉시 회수한다(master·cso 전용).
+    /// close-surface는 자기 좌석만 닫을 수 있고, 데몬의 자동 회수는 역할 좌석에 60초 grace를 둔다.
+    /// 그 사이 역할을 당장 넘겨야 할 때 쓰는 길. 살아있는 좌석은 거부된다(reap_denied).
+    #[command(name = "reap-surface")]
+    ReapSurface {
+        surface: String,
+    },
     /// ★W2/A-S3: 역할을 topology 묘비에 심는다(의도적 폐역). 데몬이 묘비 유일 작성자(단일 작성자 원칙).
     #[command(name = "tombstone")]
     Tombstone {
@@ -2027,6 +2034,19 @@ fn run(command: Command) -> i32 {
                     println!("closed {} (descendants killed{})", surface,
                              if reap { ", reap" } else { "" });
                     let _ = r;
+                })
+            }),
+
+        Command::ReapSurface { surface } => parse_surface_ref(&surface)
+            .ok_or_else(|| format!("invalid surface ref: {surface}"))
+            .and_then(|sid| {
+                request("surface.reap", json!({"surface_id": sid})).map(|r| {
+                    let role = r["role"].as_str().unwrap_or("");
+                    if role.is_empty() {
+                        println!("reaped {surface}");
+                    } else {
+                        println!("reaped {surface} (역할 {role} 해제 — 이제 claim-role 가능)");
+                    }
                 })
             }),
 

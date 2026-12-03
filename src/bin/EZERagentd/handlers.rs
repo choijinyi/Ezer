@@ -1201,6 +1201,108 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
             Reply::Single(ok_response(&id, json!({"surface_id": sid, "title": title})))
         }
 
+        // ★권한 회수: 권한 역할(master·cso)이 **죽은** 타 좌석을 grace 없이 즉시 회수한다.
+        //
+        // 왜 surface.close 로 안 되는가: close 는 "자기 좌석만"이 계약이고(위 arm), 그 계약은
+        // 남의 살아있는 pane 을 닫는 사고를 막는 핵심이라 완화해선 안 된다. 그래서 죽은 좌석
+        // 전용의 **별도 동사**를 둔다 — 완화가 아니라 분리다.
+        //
+        // 기다리면 어차피 governance 의 reap_exited_surfaces 가 치운다(역할 60초·비역할 10초).
+        // 이 동사는 그 60초를 못 기다리는 경우를 위한 것이다 — 역할 주소가 죽은 좌석에 묶여
+        // 있으면 그 역할로 새 노드를 못 세운다.
+        //
+        // 세 가지를 모두 만족할 때만 회수한다(어느 하나라도 아니면 거부):
+        //   ① 호출자가 커널 peer pid 로 확정된 pane 이고(익명 금지 — claim_role 과 같은 신원 모델),
+        //   ② 그 pane 이 master 또는 cso 역할을 **실제로 보유**하며(자기신고 금지),
+        //   ③ 대상 좌석이 exited 다. **살아있는 좌석은 어떤 조합에서도 거부**한다.
+        "surface.reap" => {
+            let Some(sid) = resolve_surface_id(&params) else {
+                return Reply::Single(err_response(&id, "invalid_params", "missing surface_id"));
+            };
+            let Some(cpid) = caller_pid else {
+                return Reply::Single(err_response(
+                    &id,
+                    "reap_denied",
+                    "surface.reap denied: caller identity unresolved (anonymous reap is refused)",
+                ));
+            };
+            let Some(caller_sid) = resolve_caller_surface(daemon, cpid) else {
+                return Reply::Single(err_response(
+                    &id,
+                    "reap_denied",
+                    "surface.reap denied: caller is not a known pane",
+                ));
+            };
+            // 권한 판정은 roles 맵이 진실 — pane 이 자기 역할을 주장하는 값은 보지 않는다.
+            let authority = {
+                let roles = daemon.roles.lock().unwrap();
+                ["master", "cso"]
+                    .iter()
+                    .find(|r| roles.get(**r).copied() == Some(caller_sid))
+                    .map(|r| r.to_string())
+            };
+            let Some(authority) = authority else {
+                daemon.bus.publish(
+                    "surface.reap_denied",
+                    "surface",
+                    Some(sid),
+                    json!({"requested_surface": sid, "caller_surface": caller_sid,
+                           "reason": "caller holds no authority role"}),
+                );
+                return Reply::Single(err_response(
+                    &id,
+                    "reap_denied",
+                    "surface.reap denied: only master or cso may reap another seat",
+                ));
+            };
+            // ★살아있는 좌석 불가침 — 이 게이트가 이 동사의 존재 이유다.
+            let (exists, exited, role) = {
+                let surfaces = daemon.surfaces.lock().unwrap();
+                match surfaces.get(&sid) {
+                    None => (false, false, None),
+                    Some(s) => (
+                        true,
+                        s.exited.load(Ordering::Relaxed),
+                        s.role.lock().unwrap().clone(),
+                    ),
+                }
+            };
+            if !exists {
+                return Reply::Single(err_response(
+                    &id,
+                    "not_found",
+                    &format!("surface {sid} not found"),
+                ));
+            }
+            if !exited {
+                daemon.bus.publish(
+                    "surface.reap_denied",
+                    "surface",
+                    Some(sid),
+                    json!({"requested_surface": sid, "caller_surface": caller_sid,
+                           "authority": authority, "reason": "target seat is alive"}),
+                );
+                return Reply::Single(err_response(
+                    &id,
+                    "reap_denied",
+                    &format!("surface.reap denied: surface {sid} is alive (only a dead seat can be reaped)"),
+                ));
+            }
+            match governance::close_surface(daemon, sid, governance::CloseCause::Reap) {
+                Ok(()) => {
+                    daemon.bus.publish(
+                        "surface.reaped",
+                        "surface",
+                        Some(sid),
+                        json!({"surface_ref": EZERagent::surface_ref(sid),
+                               "reason": "authority_reap", "role": role,
+                               "by": authority, "by_surface": caller_sid}),
+                    );
+                    Reply::Single(ok_response(&id, json!({"reaped": sid, "role": role})))
+                }
+                Err(e) => Reply::Single(err_response(&id, "reap_failed", &e)),
+            }
+        }
         "surface.close" => {
             let Some(sid) = resolve_surface_id(&params) else {
                 return Reply::Single(err_response(&id, "invalid_params", "missing surface_id"));
@@ -5238,6 +5340,116 @@ mod tests {
             daemon.roles.lock().unwrap().get("master").copied(),
             Some(victim),
             "거부됐는데 victim의 role 매핑이 정리됐다"
+        );
+    }
+
+    fn reap_surface_rpc(daemon: &Arc<Daemon>, surface_id: u64, caller_pid: Option<u32>) -> Value {
+        let req = Request {
+            id: json!(1),
+            method: "surface.reap".into(),
+            params: json!({ "surface_id": surface_id }),
+        };
+        let Reply::Single(resp) = dispatch(daemon, req, caller_pid) else {
+            panic!("expected single reply");
+        };
+        resp
+    }
+
+    /// 죽은 좌석으로 표시 — 셸 EOF 수확 경로(state.rs)와 동일하게 exited·exited_at을 함께 stamp.
+    fn mark_exited(daemon: &Arc<Daemon>, sid: u64) {
+        let surfaces = daemon.surfaces.lock().unwrap();
+        let s = surfaces.get(&sid).expect("surface exists");
+        s.exited.store(true, Ordering::Relaxed);
+        *s.exited_at.lock().unwrap() = Some(std::time::Instant::now());
+    }
+
+    /// surface.reap의 존재 이유: master·cso가 남의 **죽은** 좌석을 grace 없이 즉시 회수해
+    /// 역할 매핑을 놓게 한다(close는 자기 좌석만, watchdog reap은 역할 좌석에 60초 grace).
+    /// 역할 매핑이 풀려야 신규 pane이 claim-role로 승계할 수 있다.
+    #[test]
+    fn reap_releases_dead_foreign_role_seat() {
+        let daemon = claim_daemon();
+        let master = make_surface(&daemon, Some("master"));
+        let dead = make_surface(&daemon, Some("worker-1"));
+        let master_pid = 993_301_u32;
+        bind_caller(&daemon, master_pid, master);
+        mark_exited(&daemon, dead);
+
+        let resp = reap_surface_rpc(&daemon, dead, Some(master_pid));
+        assert_eq!(resp["ok"], json!(true), "master의 죽은 좌석 회수가 막혔다 (응답: {resp})");
+        assert_eq!(resp["result"]["role"], json!("worker-1"));
+        assert!(
+            !daemon.surfaces.lock().unwrap().contains_key(&dead),
+            "회수가 통과했는데 surface가 맵에 남아 있다"
+        );
+        assert!(
+            !daemon.roles.lock().unwrap().contains_key("worker-1"),
+            "회수 후에도 역할 매핑이 남아 있다 — 신규 pane이 승계할 수 없다"
+        );
+        // Reap은 부활 대상이라 묘비를 남기지 않는다(phoenix가 desired_roster로 되살린다).
+        assert!(
+            !daemon.tombstones.lock().unwrap().contains("worker-1"),
+            "reap이 묘비를 남겼다 — phoenix 부활이 영구 차단된다"
+        );
+    }
+
+    /// ★살아있는 좌석 불가침 — 이 게이트가 없으면 reap은 '권한자 전용 강제 종료'가 된다.
+    #[test]
+    fn reap_rejects_live_seat() {
+        let daemon = claim_daemon();
+        let master = make_surface(&daemon, Some("master"));
+        let live = make_surface(&daemon, Some("worker-1"));
+        let master_pid = 993_302_u32;
+        bind_caller(&daemon, master_pid, master);
+
+        let resp = reap_surface_rpc(&daemon, live, Some(master_pid));
+        assert_eq!(resp["ok"], json!(false), "살아있는 좌석이 회수됐다 (응답: {resp})");
+        assert_eq!(resp["error"]["code"], json!("reap_denied"));
+        assert!(
+            daemon.surfaces.lock().unwrap().contains_key(&live),
+            "거부됐는데 surface가 닫혔다"
+        );
+        assert_eq!(
+            daemon.roles.lock().unwrap().get("worker-1").copied(),
+            Some(live),
+            "거부됐는데 역할 매핑이 정리됐다"
+        );
+    }
+
+    /// 권한 게이트: roles 맵이 진실 — 워커 pane은 죽은 좌석이어도 남의 좌석을 회수할 수 없다.
+    #[test]
+    fn reap_rejects_non_authority_caller() {
+        let daemon = claim_daemon();
+        let worker = make_surface(&daemon, Some("worker-1"));
+        let dead = make_surface(&daemon, Some("cso"));
+        let worker_pid = 993_303_u32;
+        bind_caller(&daemon, worker_pid, worker);
+        mark_exited(&daemon, dead);
+
+        let resp = reap_surface_rpc(&daemon, dead, Some(worker_pid));
+        assert_eq!(resp["ok"], json!(false), "비권한 pane의 회수가 통과했다 (응답: {resp})");
+        assert_eq!(resp["error"]["code"], json!("reap_denied"));
+        assert_eq!(
+            daemon.roles.lock().unwrap().get("cso").copied(),
+            Some(dead),
+            "거부됐는데 역할 매핑이 정리됐다"
+        );
+    }
+
+    /// 익명 발신(caller_pid None = 데몬 내부 경로)도 거부 — close와 달리 reap은 남의 좌석을
+    /// 대상으로 하므로 신원 미해결을 통과로 쳐서는 안 된다(데몬 내부는 close_surface를 직접 호출).
+    #[test]
+    fn reap_rejects_anonymous_caller() {
+        let daemon = claim_daemon();
+        let dead = make_surface(&daemon, Some("worker-1"));
+        mark_exited(&daemon, dead);
+
+        let resp = reap_surface_rpc(&daemon, dead, None);
+        assert_eq!(resp["ok"], json!(false), "익명 회수가 통과했다 (응답: {resp})");
+        assert_eq!(resp["error"]["code"], json!("reap_denied"));
+        assert!(
+            daemon.surfaces.lock().unwrap().contains_key(&dead),
+            "거부됐는데 surface가 닫혔다"
         );
     }
 
