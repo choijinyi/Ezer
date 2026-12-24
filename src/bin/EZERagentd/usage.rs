@@ -1033,7 +1033,51 @@ pub fn claude_project_component(cwd: &str) -> String {
 // 태스크(async curl — tokio 워커 미블로킹). HTTP 클라이언트 의존성을 더하지 않으려 curl
 // 셸아웃을 쓴다(codex의 lsof 셸아웃과 동형). 실패·미설치는 graceful(배지 없음 유지).
 
+//
+// ★기본 꺼짐(opt-in) — 2026-12 약관 확인에 따른 결정.
+// Antigravity 추가 약관 §6 이 허용하는 것은 "수정하지 않은 하네스를 **지원되는 인터페이스**로
+// 돌리는 것"이다(다른 하네스에서 도구·서브에이전트로 호출, 헤드리스 CLI, ACP UI 등). 에제르가 agy 를
+// 리뷰어 좌석으로 띄우는 것은 그 안에 든다. 그러나 이 수집기가 부르는 LS RPC 는 문서화되지 않은
+// 내부 인터페이스라 그 허용 문언 밖이다. 토큰을 꺼내지도 런타임을 우회하지도 않으므로 §6 의 금지
+// 항목(a·b·c)에 명시적으로 걸리는 것은 아니지만, Google 포럼의 공식 답변(2026-11-23)은 소비자
+// 요금제에 "공개 쿼터 API 가 없다"고 하고 제3자 앱의 자동 쿼터 폴링을 "지원하지 않으며 약관상
+// 위험이 있다"고 했다 — 문서화된 `agy -p /usage` 에 대해서조차 그랬다. 다른 제3자 클라이언트들은
+// 쿼터 표시를 내렸다.
+// 그래서 배포 기본값은 꺼짐이다: 배지 하나를 위해 **모든 사용자의** Antigravity 접근을 정지 위험에
+// 걸어 둘 수 없다. 위험을 알고 켜는 것은 사용자 각자의 결정이다(env 또는 policy.json).
+
 const AGY_SVC: &str = "exa.language_server_pb.LanguageServerService";
+
+/// agy 쿼터 프로브를 켤지의 순수 판정. env 가 있으면 env, 없으면 policy, 둘 다 없으면 **꺼짐**.
+/// env 는 "1"·"true"·"on"·"yes" 만 켬이고 그 밖의 값(빈 문자열·오타 포함)은 전부 꺼짐이다 —
+/// 이 스위치는 실수로 켜지는 쪽이 비싼 쪽이라 fail-closed 로 읽는다.
+pub fn agy_quota_decision(env: Option<&str>, policy: Option<bool>) -> bool {
+    match env {
+        Some(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        ),
+        None => policy.unwrap_or(false),
+    }
+}
+
+/// `~/.EZERagent/policy.json` 의 `agy_quota_probe`(bool). 파일 부재·파싱 실패·키 부재·bool 아님 = None.
+fn agy_quota_policy() -> Option<bool> {
+    let path = EZERagent::home_dir().join(".EZERagent").join("policy.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<Value>(&text)
+        .ok()?
+        .get("agy_quota_probe")?
+        .as_bool()
+}
+
+/// 지금 프로브를 돌려도 되는가 — 매 틱 다시 읽는다(policy.json 을 고치면 재시작 없이 반영).
+fn agy_quota_enabled() -> bool {
+    agy_quota_decision(
+        EZERagent::env_compat("EZERAGENT_AGY_QUOTA").as_deref(),
+        agy_quota_policy(),
+    )
+}
 
 fn agy_poll_secs() -> u64 {
     EZERagent::env_compat("EZERAGENT_AGY_POLL_SECS")
@@ -1185,6 +1229,34 @@ fn update_agy_usage(daemon: &Arc<Daemon>, s: &Arc<Surface>, rate: Vec<RateWindow
     }
 }
 
+/// 프로브가 올려 둔 쿼터 배지(source:"agy-rpc")를 거둔다 — 다른 출처의 관측값은 건드리지 않는다.
+/// 프로브를 끈 뒤에도 마지막 숫자가 남아 있으면 "지금 값"처럼 읽힌다(낡은 숫자는 없는 것보다 나쁘다).
+/// 거둔 좌석 수를 돌려준다.
+fn clear_agy_usage(daemon: &Arc<Daemon>) -> usize {
+    let surfaces: Vec<Arc<Surface>> = daemon.surfaces.lock().unwrap().values().cloned().collect();
+    let mut cleared = 0;
+    for s in surfaces {
+        let mut u = s.observed_usage.lock().unwrap();
+        if u.as_ref().is_some_and(|p| p.source == "agy-rpc") {
+            *u = None;
+            drop(u);
+            cleared += 1;
+            daemon.bus.publish(
+                "usage.updated",
+                "usage",
+                Some(s.id),
+                json!({
+                    "surface_ref": EZERagent::surface_ref(s.id),
+                    "role": s.role.lock().unwrap().clone(),
+                    "agent": "gemini", "ctx_pct": Value::Null,
+                    "rate": Value::Array(Vec::new()), "source": "agy-rpc", "cleared": true,
+                }),
+            );
+        }
+    }
+    cleared
+}
+
 /// 한 agy surface의 쿼터 수집 — 캐시 포트 우선, 실패 시 lsof 재발견·probe. 전부 실패면 graceful.
 async fn collect_agy_for(daemon: &Arc<Daemon>, s: &Arc<Surface>, ports: &mut HashMap<u64, u16>) {
     let mut candidates: Vec<u16> = Vec::new();
@@ -1215,6 +1287,15 @@ pub fn spawn_agy_collector(daemon: Arc<Daemon>) {
         let mut ports: HashMap<u64, u16> = HashMap::new();
         loop {
             tokio::time::sleep(Duration::from_secs(agy_poll_secs())).await;
+            // ★기본 꺼짐 — 켜지 않았으면 agy 프로세스에 손대지 않는다(lsof 포트 탐색도 하지 않는다).
+            // 돌다가 꺼진 경우엔 이미 올린 배지가 낡은 숫자로 남지 않게 거둔다.
+            if !agy_quota_enabled() {
+                if !ports.is_empty() {
+                    ports.clear();
+                }
+                clear_agy_usage(&daemon);
+                continue;
+            }
             let surfaces: Vec<Arc<Surface>> = {
                 daemon
                     .surfaces
@@ -1512,6 +1593,77 @@ mod tests {
         assert_eq!(r[1].label, "7d", "weekly→7d 라벨 통일");
         assert!((r[1].used_pct - 5.1576).abs() < 0.01, "weekly used≈5.16: {}", r[1].used_pct);
         assert!(r[0].resets_at.is_some(), "resetTime ISO8601→epoch 변환");
+    }
+
+    /// 프로브는 **기본 꺼짐**이다. 문서화되지 않은 내부 RPC 를 부르는 일이라, 켜는 것은 사용자가
+    /// 알고 하는 결정이어야 한다. 실수로 켜지는 쪽이 비싼 쪽이므로 env 는 fail-closed 로 읽는다.
+    #[test]
+    fn agy_quota_probe_is_off_unless_explicitly_enabled() {
+        // 아무 설정 없음 → 꺼짐(배포 기본값).
+        assert!(!agy_quota_decision(None, None));
+        // policy.json 으로 켬/끔.
+        assert!(agy_quota_decision(None, Some(true)));
+        assert!(!agy_quota_decision(None, Some(false)));
+        // env 가 있으면 env 가 이긴다(양방향).
+        assert!(agy_quota_decision(Some("1"), Some(false)));
+        assert!(!agy_quota_decision(Some("0"), Some(true)));
+        for on in ["1", "true", "TRUE", "on", "yes", " 1 "] {
+            assert!(agy_quota_decision(Some(on), None), "켜져야 한다: {on:?}");
+        }
+        // 켬 어휘 밖은 전부 꺼짐 — 빈 값·오타·숫자 2 로 켜지지 않는다.
+        for off in ["", "0", "false", "off", "no", "2", "ture", "enable"] {
+            assert!(!agy_quota_decision(Some(off), Some(true)), "꺼져야 한다: {off:?}");
+        }
+    }
+
+    /// 프로브를 끄면 이미 올린 배지를 거둔다 — 낡은 숫자가 '지금 값'처럼 남지 않게.
+    /// 다른 출처(claude transcript 등)의 관측값은 건드리지 않는다.
+    #[test]
+    fn clearing_agy_usage_leaves_other_sources_alone() {
+        let dir = std::env::temp_dir().join(format!(
+            "EZERagent-agyoff-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let daemon = Daemon::new(dir.join("EZERagentd.sock"));
+        let mk = |source: &str| {
+            let s = daemon
+                .create_surface(None, Some("sleep 30".into()), None, None, 24, 80)
+                .expect("create surface");
+            daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+            *s.observed_usage.lock().unwrap() = Some(ObservedUsage {
+                agent: "x".into(),
+                ctx_tokens: None,
+                ctx_window: None,
+                ctx_pct: None,
+                rate: vec![RateWindow { label: "5h".into(), used_pct: 40.0, resets_at: None }],
+                source: source.into(),
+                session_file: String::new(),
+                updated_at: now_epoch(),
+            });
+            s
+        };
+        let agy = mk("agy-rpc");
+        let claude = mk("transcript");
+
+        assert_eq!(clear_agy_usage(&daemon), 1, "agy 배지 한 건만 거둬야 한다");
+        assert!(agy.observed_usage.lock().unwrap().is_none(), "agy 배지가 남았다");
+        assert_eq!(
+            claude.observed_usage.lock().unwrap().as_ref().map(|u| u.source.clone()),
+            Some("transcript".to_string()),
+            "다른 출처의 관측값을 건드렸다"
+        );
+        // 두 번째 호출은 할 일이 없다(매 틱 불려도 이벤트를 쏟아 내지 않는다).
+        assert_eq!(clear_agy_usage(&daemon), 0);
+
+        for s in [agy, claude] {
+            let _ = crate::governance::close_surface(&daemon, s.id, crate::governance::CloseCause::Reap);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
