@@ -183,7 +183,7 @@ def t4_erased(_root):
 def seat(role, session_file, cwd):
     return {"surface_ref": "surface:1", "role": role, "agent": "claude", "agent_alive": True,
             "exited": False, "idle_secs": 5, "queue_depth": 0, "queue_paused": False,
-            "state": None, "task": None, "cwd": cwd, "usage": {"session_file": session_file}}
+            "status": None, "cwd": cwd, "usage": {"session_file": session_file}}
 
 
 def run_round(root, status):

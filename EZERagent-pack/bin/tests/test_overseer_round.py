@@ -57,8 +57,10 @@ def check(name, cond, detail=""):
 def seat(role, **kw):
     s = {"surface_ref": f"surface:{abs(hash(role)) % 90 + 1}", "role": role, "agent": "claude",
          "agent_alive": True, "exited": False, "idle_secs": 5, "queue_depth": 0,
-         "queue_paused": False, "state": None, "task": None}
+         "queue_paused": False}
     s.update(kw)
+    st = s.pop("state", None)  # 실제 데몬의 모양: 자기보고는 status 아래에 있고, 없으면 null 이다
+    s["status"] = {"state": st, "task": None, "context_pct": None, "age_secs": s["idle_secs"]} if st else None
     return s
 
 
@@ -166,7 +168,14 @@ def t3_kinds(root):
     check("데몬 전체 일시정지 중엔 deaf 아님", c == {})
 
     c, rows, staff = ov.observe(status(seat("overseer", exited=True), seat("master")), {"roles": ["master", "overseer"], "tombstones": []}, CFG)
-    check("감독관 자신은 직원 점검 대상이 아니다", c == {} and len(staff) == 1, str(c))
+    check("감독관 좌석은 직원으로 세지 않는다", len(staff) == 1 and all(x["role"] != "overseer" for x in staff), str(staff))
+    check("★죽은 감독관 좌석은 조건이다(감독이 꺼진 것을 숨기지 않는다)", list(c) == ["down:overseer"] and c["down:overseer"]["kind"] == "dead", str(c))
+    c, rows, staff = ov.observe(status(seat("overseer", state="working", idle_secs=99999, queue_depth=0), seat("master")), None, CFG)
+    check("살아 있는 감독관 좌석은 조건도 행도 만들지 않는다", c == {} and rows == [], str((c, rows)))
+    c, _, _ = ov.observe(status(seat("master")), {"roles": ["master", "overseer"], "tombstones": []}, CFG)
+    check("명부에 있는 감독관 좌석이 사라지면 조건이다", list(c) == ["down:overseer"] and c["down:overseer"]["kind"] == "vanished", str(c))
+    c, _, _ = ov.observe(status(seat("master")), {"roles": ["master", "overseer"], "tombstones": ["overseer"]}, CFG)
+    check("의도적으로 닫은 감독관 좌석(묘비)은 조건이 아니다", c == {}, str(c))
 
 
 def t4_close(root):
@@ -201,6 +210,13 @@ def t5_idle_rows(root):
     check("부름 구동 역할(cso·reviewer-*)은 제외", all(r["seat"] not in ("cso", "reviewer-codex") for r in rows))
     out = json.loads(run(root, st).stdout)
     check("회차 출력에 행이 실린다", len(out["rows_for_seat"]) == 1 and out["clean"] is False, str(out))
+    flat = seat("worker", idle_secs=2000)
+    flat["state"] = "working"  # 데몬이 주지 않는 모양(최상위 state)
+    _, r2, _ = ov.observe(status(flat), None, CFG)
+    check("자기보고는 status.state 에서 읽는다(최상위 state 는 데몬이 주지 않는다)", r2 == [], str(r2))
+    nostat = seat("worker", idle_secs=2000)
+    _, r3, _ = ov.observe(status(nostat), None, CFG)
+    check("자기보고가 없는 좌석(status null)은 행이 아니다", nostat["status"] is None and r3 == [], str(r3))
 
 
 def t6_evidence(root):

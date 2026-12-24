@@ -72,8 +72,10 @@ def clear_calls(root):
 def seat(role, **kw):
     s = {"surface_ref": "surface:1", "role": role, "agent": "claude", "agent_alive": True,
          "exited": False, "idle_secs": 5, "queue_depth": 0, "queue_paused": False,
-         "state": None, "task": None, "usage": None}
+         "usage": None}
     s.update(kw)
+    st = s.pop("state", None)  # 실제 데몬의 모양: 자기보고는 status 아래에 있고, 없으면 null 이다
+    s["status"] = {"state": st, "task": None, "context_pct": None, "age_secs": s["idle_secs"]} if st else None
     return s
 
 

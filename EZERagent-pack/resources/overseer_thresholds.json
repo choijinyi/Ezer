@@ -9,6 +9,13 @@
   },
   "head_role": "master",
   "seat_role": "overseer",
+  "_seat_doc": "감독관 좌석과 주고받기. seat_model 은 모델 이름의 앞머리 — 좌석의 세션 기록에 적힌 모델이 이것으로 시작하지 않으면 한 번 올린다(빈 문자열이면 확인하지 않는다). 부름은 seat_wake_min_gap_secs 에 한 번을 넘지 않고, 부른 뒤 seat_answer_within_ticks 회차 안에 좌석의 줄이 없으면 멈춤이다. 생존 확인은 레인에 activity_window_secs 안의 활동이 있을 때만 proof_of_life_secs 마다 묻는다.",
+  "seat_model": "claude-haiku",
+  "seat_wake_min_gap_secs": 1800,
+  "seat_answer_within_ticks": 2,
+  "proof_of_life_secs": 21600,
+  "activity_window_secs": 21600,
+  "not_activity_roles": ["cso", "overseer*"],
   "event_driven_roles": [
     "cso",
     "reviewer-*",

@@ -583,6 +583,19 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
 
         "system.identify" => {
             let caller = params.get("caller").cloned().unwrap_or(Value::Null);
+            // caller 는 호출자가 env 로 **주장**한 값이다. caller_verified 는 커널이 알려 준 peer pid 를
+            // pane 까지 거슬러 올라가 얻은 값이고, 역할은 roles 맵(권한의 진실)에서 읽는다 — 위조할 수 없다.
+            // pane 밖 호출자·미상이면 null. 감독 판정처럼 "누가 불렀는가"가 곧 권한인 곳이 이 값을 쓴다.
+            let caller_verified = caller_pid
+                .and_then(|p| resolve_caller_surface(daemon, p))
+                .map(|sid| {
+                    let roles = daemon.roles.lock().unwrap();
+                    let mut held: Vec<String> =
+                        roles.iter().filter(|(_, v)| **v == sid).map(|(k, _)| k.clone()).collect();
+                    held.sort();
+                    json!({"surface_id": sid, "surface_ref": format!("surface:{sid}"), "roles": held})
+                })
+                .unwrap_or(Value::Null);
             Reply::Single(ok_response(
                 &id,
                 json!({
@@ -593,6 +606,7 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
                     "latest_seq": daemon.bus.latest_seq(),
                     "surface_count": daemon.surfaces.lock().unwrap().len(),
                     "caller": caller,
+                    "caller_verified": caller_verified,
                 }),
             ))
         }
@@ -5722,6 +5736,33 @@ mod tests {
             .iter()
             .find(|v| v["surface_id"].as_u64() == Some(sid))
             .expect("surface entry present")
+    }
+
+    #[test]
+    fn identify_reports_kernel_verified_caller_roles() {
+        // env 로 주장한 caller 와 별개로, peer pid 로 확인된 pane 과 그 pane 이 가진 역할을 돌려준다.
+        let daemon = isolated_daemon();
+        let seat = make_surface(&daemon, Some("overseer"));
+        let pid = 4_100_001u32;
+        daemon.caller_cache.lock().unwrap().insert(pid, (Some(seat), crate::state::now_epoch(), None));
+        let call = |caller_pid: Option<u32>| {
+            let req = Request {
+                id: json!(1),
+                method: "system.identify".into(),
+                params: json!({"caller": {"surface_id": 999, "surface_ref": "surface:999"}}),
+            };
+            let Reply::Single(resp) = dispatch(&daemon, req, caller_pid) else {
+                panic!("expected single reply");
+            };
+            resp["result"].clone()
+        };
+        let r = call(Some(pid));
+        assert_eq!(r["caller_verified"]["surface_id"], json!(seat), "{r}");
+        assert_eq!(r["caller_verified"]["roles"], json!(["overseer"]), "{r}");
+        // 주장값은 그대로 메아리칠 뿐 — 검증값을 바꾸지 못한다.
+        assert_eq!(r["caller"]["surface_id"], json!(999), "{r}");
+        // pane 밖 호출자(pid 미상)는 null — 주장값이 있어도 검증된 것으로 승격되지 않는다.
+        assert_eq!(call(None)["caller_verified"], Value::Null);
     }
 
     #[test]

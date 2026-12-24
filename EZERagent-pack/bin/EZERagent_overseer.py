@@ -55,11 +55,28 @@
         ★감시 대상이 자기에 대한 보고를 거를 수 없게 한다.
   한 회차에 받는 곳마다 한 통으로 묶는다. 점검기가 좌석에 닿는 경로는 이 전달 하나뿐이다.
 
-저장: <감독 디렉터리>/ledger.jsonl · state.json · findings/F0001.json
+감독관 좌석과 주고받기(좌석이 없어도 점검기는 혼자 돈다 — 그때는 부르지 않는다):
+  행(row)     코드가 정하지 않은 관찰은 번호(R0001)가 붙은 행으로 남는다. 같은 관찰은 한 번만 행이 된다.
+  rows        좌석이 읽을 미판정 행. 증거 전부는 show --row.
+  grade       좌석의 **유일한** 쓰기 경로 — 원장에 한 줄:
+                --row R0001 --grade IDLE|STOPPED|SLOPPY|FALSE_REPORT|CLEAN --why <근거>
+                --checkin                       생존 확인
+                --twin-missed --why <근거>      점검기가 멈췄다는 신고
+              부른 pane 이 감독관 좌석인지 데몬이 확인한다(커널이 알려 준 호출자 — env 주장이 아니다).
+              ★감시받는 좌석이 자기 행을 스스로 CLEAN 으로 닫을 수 없어야 한다.
+              같은 행·같은 등급은 한 번만 적힌다. 다음 회차가 그 줄을 읽어 전달한다:
+              IDLE·STOPPED·FALSE_REPORT → NOW · SLOPPY → DAILY · CLEAN → 원장에만.
+  부름        새 행이 생기면 좌석을 부른다(최소 간격 안에 한 번). 오래 조용하면 생존 확인을 묻는다
+              (레인에 활동이 있을 때만). 부른 뒤 정해진 회차 안에 좌석의 줄이 없으면 멈춤이다.
+  좌석의 모델  세션 기록에 적힌 모델이 정해진 모델군이 아니면 한 번 올린다. 알 수 없으면 올리지 않는다.
+  감독관(좌석·점검기) 자신에 대한 발견은 대표가 아니라 한 단계 위로 간다.
+  거른 회차는 원장에만 적는다(missed_ticks). 데몬이 살아 있었는데 걸렀으면 notes 에 따로 적는다.
+
+저장: <감독 디렉터리>/ledger.jsonl · state.json · findings/F0001.json · rows/R0001.json
   감독 디렉터리 = $EZERAGENT_OVERSEER_DIR, 없으면 <팩>/round/overseer (팩은 레인마다 따로라
   레인별로 자연히 갈린다). 원장은 봉인 사슬이다(EZERagent_ledger.py).
 
-exit: 0 ok · 1 회차 실패(원장에 실패 줄을 남긴다)·없는 발견 · 2 사용법 · 3 원장 무결성 실패
+exit: 0 ok · 1 회차 실패(원장에 실패 줄을 남긴다)·없는 발견/행·거부된 판정 · 2 사용법 · 3 원장 무결성 실패
 """
 import argparse
 import datetime
@@ -188,11 +205,21 @@ def observe(status, topology, cfg):
     staff = []
     for s in status.get("surfaces", []):
         role = s.get("role")
-        if not role or role_in(role, [seat_role + "*"]):
-            continue  # 역할 없는 pane 은 직원이 아니다 · 감독관 자신은 직원 점검 대상이 아니다
-        staff.append(s)
+        if not role:
+            continue  # 역할 없는 pane 은 직원이 아니다
         exited = bool(s.get("exited"))
         agent_dead = bool(s.get("agent")) and s.get("agent_alive") is False
+        if role_in(role, [seat_role + "*"]):
+            # 감독관 좌석은 직원이 아니다(행·세션 기록 판정 대상이 아니다). 다만 죽은 것은 조건이다 —
+            # 감독이 꺼진 것을 아무도 모르면 감독이 있는 것처럼 보일 뿐이다. 받는 곳은 한 단계 위다.
+            if exited or agent_dead:
+                conds[f"down:{role}"] = {"kind": "dead", "seat": role,
+                                         "why": "셸이 끝났다" if exited else "에이전트가 죽고 셸만 남았다",
+                                         "evidence": s}
+            else:
+                live_roles.add(role)
+            continue
+        staff.append(s)
         if not exited:
             live_roles.add(role)
         if exited or agent_dead:
@@ -211,7 +238,7 @@ def observe(status, topology, cfg):
                 "evidence": s,
             }
         if (
-            s.get("state") == "working"
+            ((s.get("status") or {}).get("state")) == "working"  # 자기보고는 status 아래에 있다
             and (s.get("idle_secs") or 0) >= idle_th
             and not role_in(role, event_driven)
         ):
@@ -225,7 +252,7 @@ def observe(status, topology, cfg):
             )
     if topology is not None:
         for role in topology["roles"]:
-            if role in topology["tombstones"] or role_in(role, [seat_role + "*"]):
+            if role in topology["tombstones"]:
                 continue
             if role not in live_roles and f"down:{role}" not in conds:
                 conds[f"down:{role}"] = {
@@ -264,7 +291,7 @@ def decide(conds, state, now, cfg):
                 renotify.append({"finding": ep["finding"], "grade": "STOPPED", "kind": c["kind"],
                                  "seat": c["seat"], "why": c["why"], "lasted_secs": int(lasted),
                                  "nth": ep["notified"]})
-        if ep["finding"] is None and lasted >= th[c["kind"]]:
+        if ep["finding"] is None and lasted >= th.get(c["kind"], 0):
             fid = f"F{next_f:04d}"
             next_f += 1
             ep["finding"] = fid
@@ -279,7 +306,7 @@ def decide(conds, state, now, cfg):
                     "why": c["why"],
                     "first_seen": ep["first_seen"],
                     "lasted_secs": int(lasted),
-                    "threshold_secs": th[c["kind"]],
+                    "threshold_secs": th.get(c["kind"], 0),
                     "evidence": c["evidence"],
                 }
             )
@@ -626,7 +653,7 @@ def scan_transcripts(staff, state, cfg, notes):
 #   NOW    : STOPPED · FALSE_REPORT (그리고 좌석이 매긴 IDLE) — 발견되는 회차에 한 통.
 #   DAILY  : SLOPPY 건수 — 하루가 지나면 받는 이마다 한 줄.
 #   LEDGER : 깨끗한 회차 · 닫힘 — 원장에만.
-NOW_GRADES = ("STOPPED", "FALSE_REPORT", "IDLE")
+NOW_GRADES = ("STOPPED", "FALSE_REPORT", "IDLE", "WRONG_MODEL")
 DAILY_GRADES = ("SLOPPY",)
 _SOCKET_ENVS = ("EZERAGENT_SOCKET", "AITERM_SOCKET")
 
@@ -642,10 +669,11 @@ def lane_of(status):
     return is_dept, label
 
 
-def receiver_of(seat, head_role, is_dept):
+def receiver_of(seat, head_role, is_dept, seat_role="overseer"):
     """발견을 받을 곳. ★감시 대상이 자기에 대한 보고를 거르면 안 된다 — 부서장에 대한 발견은
-    부서장이 아니라 본부로, 본부 대표에 대한 발견은 오너로 간다."""
-    if seat == head_role:
+    부서장이 아니라 본부로, 본부 대표에 대한 발견은 오너로 간다. 감독관(좌석·점검기) 자신에 대한
+    발견도 한 단계 위로 간다 — 대표는 감독을 받는 쪽이라 감독이 꺼진 사실의 수신자가 될 수 없다."""
+    if seat == head_role or role_in(seat, [seat_role + "*"]):
         return "office" if is_dept else "owner"
     return "head"
 
@@ -657,12 +685,12 @@ def one_level_up(dest, is_dept):
     return "owner"
 
 
-def plan_messages(items, head_down, head_role, is_dept, label):
+def plan_messages(items, head_down, head_role, is_dept, label, seat_role="overseer"):
     """NOW 항목들을 받는 곳별 한 통으로 묶는다. {dest: {"text", "findings", "rerouted"}}.
     부서장 좌석이 지금 멈춰 있으면 부서장 앞 항목은 한 단계 위로 올린다(죽은 좌석에 보내지 않는다)."""
     by_dest = {}
     for it in items:
-        dest = receiver_of(it["seat"], head_role, is_dept)
+        dest = receiver_of(it["seat"], head_role, is_dept, seat_role)
         rerouted = False
         if dest == "head" and head_down:
             dest, rerouted = one_level_up(dest, is_dept), True
@@ -684,10 +712,10 @@ def plan_messages(items, head_down, head_role, is_dept, label):
     return out
 
 
-def deliver(dest, text, head_role, is_dept):
+def deliver(dest, text, head_role, is_dept, seat_role="overseer"):
     """한 통을 보낸다. (성공 여부, 오류). 점검기가 좌석에 닿는 **유일한** 경로다.
     head = 이 레인의 대표에게 큐 전달 · office = 본부(기본 데몬) 대표에게 큐 전달 ·
-    owner = 본부 승인 피드에 알림 카드.
+    owner = 본부 승인 피드에 알림 카드 · seat = 이 레인의 감독관 좌석을 부른다(읽을 행·생존 확인).
     부서 레인에서 본부로 올릴 때만 소켓 지정을 걷어 낸다(기본 데몬 = 본부). 본부 레인에서는
     지금 물려 있는 데몬이 곧 본부이므로 그대로 둔다 — 걷어 내면 본부가 기본 위치가 아닌 설치에서
     엉뚱한 데몬에 카드가 올라간다."""
@@ -699,7 +727,7 @@ def deliver(dest, text, head_role, is_dept):
     if dest == "owner":
         argv = [exe, "feed", "push", "--kind", "overseer", "--title", text[:120], "--body", text]
     else:
-        argv = [exe, "send", "--queued", "--to", head_role, text]
+        argv = [exe, "send", "--queued", "--to", seat_role if dest == "seat" else head_role, text]
     try:
         r = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -735,7 +763,7 @@ def daily_digests(state, today, head_role, is_dept, label):
         for dest, seats in daily[date].items():
             total = sum(seats.values())
             detail = ", ".join(f"{seat} {n}건" for seat, n in sorted(seats.items()))
-            line = f"{date} 검증 출력 지우기 {total}건({detail})"
+            line = f"{date} SLOPPY {total}건({detail})"
             plan.setdefault(dest, []).append(line)
     for date in [d for d in daily if d < today]:
         del daily[date]
@@ -745,6 +773,209 @@ def daily_digests(state, today, head_role, is_dept, label):
                      + " — 원장: EZERagent_overseer.py ledger",
                      "findings": [], "rerouted": False}
     return out
+
+
+# ───────────────────────── 감독관 좌석과 주고받기 ─────────────────────────
+# 점검기는 코드가 정할 수 있는 것만 정한다. 정할 수 없는 것은 **행(row)** 으로 남기고, 감독관 좌석이
+# 기록을 읽고 등급을 매긴다. 좌석이 쓰는 길은 `grade` 하나뿐이고, 그것도 원장에 한 줄 덧붙이는 것이다
+# (상태 파일은 회차만 쓴다 — 두 쓰는 이가 한 파일을 다투지 않는다). 다음 회차가 그 줄을 읽어 전달한다.
+SEAT_GRADES = ("IDLE", "STOPPED", "SLOPPY", "FALSE_REPORT", "CLEAN")
+_ROW_KEYS_MAX = 1000
+
+
+def rows_dir():
+    return os.path.join(ov_dir(), "rows")
+
+
+def row_key(r):
+    """같은 관찰을 두 번 행으로 만들지 않기 위한 열쇠. idle-suspect 는 조건이 이어지는 동안 좌석당
+    하나다(회차마다 새 행을 만들지 않는다). 나머지는 증거가 같으면 같은 행이다."""
+    if r["kind"] == "idle-suspect":
+        return f"idle-suspect:{r['seat']}"
+    blob = json.dumps(r.get("evidence"), sort_keys=True, ensure_ascii=False, default=str)
+    return f"{r['kind']}:{r['seat']}:{hashlib.sha256(blob.encode('utf-8')).hexdigest()[:16]}"
+
+
+def register_rows(rows, state, now):
+    """이번 회차의 행을 등록한다. (새 행 번호들, 조건이 풀려 접은 행 번호들). state 를 고친다.
+    증거는 줄이지 않고 행 파일(rows/R0001.json)에 전부 남긴다."""
+    keys = state.setdefault("row_keys", {})
+    pending = state.setdefault("rows", {})
+    nxt = int(state.get("next_row", 1))
+    new_ids, idle_now = [], set()
+    for r in rows:
+        k = row_key(r)
+        if r["kind"] == "idle-suspect":
+            idle_now.add(k)
+        if k in keys:
+            continue
+        rid = f"R{nxt:04d}"
+        nxt += 1
+        keys[k] = rid
+        rec = {"row": rid, "kind": r["kind"], "seat": r["seat"], "why": r["why"], "t": now,
+               "t_iso": ledger.now_iso()}
+        write_atomic(os.path.join(rows_dir(), rid + ".json"), dict(rec, evidence=r.get("evidence")))
+        pending[rid] = rec
+        new_ids.append(rid)
+    cleared = []
+    for k in [k for k in keys if k.startswith("idle-suspect:") and k not in idle_now]:
+        rid = keys.pop(k)  # 조건이 풀렸다 — 다시 생기면 새 행이다
+        if pending.pop(rid, None) is not None:
+            cleared.append(rid)
+    for k in sorted(keys, key=lambda x: keys[x])[: max(0, len(keys) - _ROW_KEYS_MAX)]:
+        del keys[k]
+    state["next_row"] = nxt
+    return new_ids, cleared
+
+
+def consume_seat_lines(entries, state, seat_role):
+    """원장에서 아직 처리하지 않은 좌석 줄(판정·생존 확인·'점검기가 멈췄다')을 읽는다.
+    (발견 후보들, 처리한 판정 요약들). state 의 ledger_seen · seat_last_line_t · rows 를 고친다."""
+    seen = min(int(state.get("ledger_seen", 0)), len(entries))
+    found, graded = [], []
+    pending = state.setdefault("rows", {})
+    for e in entries[seen:]:
+        p = e.get("payload") or {}
+        typ = p.get("type")
+        if typ not in ("seat_grade", "seat_checkin", "twin_missed"):
+            continue
+        state["seat_last_line_t"] = max(float(state.get("seat_last_line_t", 0)), float(p.get("t", 0)))
+        if typ == "twin_missed":
+            found.append({"grade": "STOPPED", "kind": "twin-missed", "seat": seat_role + "-twin",
+                          "why": f"감독관 좌석의 신고: {p.get('why', '')}", "by": "seat", "evidence": p})
+        elif typ == "seat_grade":
+            rid, g = p.get("row"), p.get("grade")
+            pending.pop(rid, None)
+            graded.append({"row": rid, "grade": g})
+            if g in ("IDLE", "STOPPED", "FALSE_REPORT", "SLOPPY"):
+                found.append({"grade": g, "kind": p.get("kind") or "seat-graded", "seat": p.get("seat"),
+                              "why": f"감독관 판정({rid}): {p.get('why', '')}", "by": "seat",
+                              **({"count": 1} if g == "SLOPPY" else {}), "evidence": p})
+    state["ledger_seen"] = len(entries)
+    return found, graded
+
+
+def seat_of(status, cfg):
+    """이 레인의 감독관 좌석(살아 있는 것). 없으면 None — 그때 점검기는 혼자 돌고, 부르지도
+    '응답이 없다'고 하지도 않는다(없는 좌석을 멈췄다고 하지 않는다)."""
+    seat_role = cfg.get("seat_role", "overseer")
+    for s in status.get("surfaces", []):
+        if (role_in(s.get("role") or "", [seat_role + "*"]) and not s.get("exited")
+                and not (s.get("agent") and s.get("agent_alive") is False)):
+            return s
+    return None
+
+
+def seat_model(session_file, tail=262144):
+    """좌석 세션 기록의 가장 최근 assistant 줄의 모델. 알 수 없으면 None."""
+    if not session_file:
+        return None
+    try:
+        with open(session_file, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - tail))
+            data = f.read()
+    except OSError:
+        return None
+    model = None
+    for line in data.splitlines():
+        if b'"assistant"' not in line:
+            continue
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        msg = o.get("message") if isinstance(o, dict) and o.get("type") == "assistant" else None
+        m = msg.get("model") if isinstance(msg, dict) else None
+        if isinstance(m, str) and m and not m.startswith("<"):
+            model = m
+    return model
+
+
+def check_seat_model(seat, state, cfg):
+    """(모델 이름 또는 None, 발견 후보 또는 None). 감독관 좌석은 정해진 모델군으로 돈다 — 회차마다
+    깨어나는 좌석이라 비용이 곧 설계의 일부다. 다른 모델이면 (세션 기록·모델)당 한 번 올린다.
+    모델을 알 수 없으면 올리지 않는다(모르는 것을 틀렸다고 하지 않는다)."""
+    want = cfg.get("seat_model") or ""
+    sf = (seat.get("usage") or {}).get("session_file")
+    model = seat_model(sf)
+    if not model or not want or model.startswith(want):
+        return model, None
+    key = f"{sf}:{model}"
+    flagged = state.setdefault("model_flagged", [])
+    if key in flagged:
+        return model, None
+    flagged.append(key)
+    del flagged[:-50]
+    return model, {"grade": "WRONG_MODEL", "kind": "seat-model", "seat": seat.get("role"),
+                   "why": f"감독관 좌석의 모델이 {model} 이다(정해진 모델군: {want}*)",
+                   "evidence": {"session_file": sf, "model": model, "want_prefix": want,
+                                "surface_ref": seat.get("surface_ref")}}
+
+
+def lane_active(staff, cfg):
+    """레인에 최근 활동이 있었는가 — 생존 확인은 일이 도는 동안에만 묻는다(빈 레인을 깨우지 않는다)."""
+    win = cfg.get("activity_window_secs", 21600)
+    quiet = cfg.get("not_activity_roles", ["cso", "overseer*"])
+    return any(not s.get("exited") and not role_in(s["role"], quiet)
+               and s.get("idle_secs") is not None and s["idle_secs"] < win for s in staff)
+
+
+def unanswered_cond(state, now, cfg):
+    """부른 뒤 정해진 회차 안에 좌석의 줄(판정·생존 확인)이 없으면 조건이다. 답이 오면 풀린다."""
+    w = state.get("seat_wake") or {}
+    since = w.get("awaiting_since")
+    if since is None:
+        return None
+    if float(state.get("seat_last_line_t", 0)) >= since:
+        w["awaiting_since"] = None
+        return None
+    limit = cfg.get("seat_answer_within_ticks", 2) * cfg.get("tick_secs", 600)
+    if now - since < limit:
+        return None
+    seat_role = cfg.get("seat_role", "overseer")
+    return {"kind": "unanswered", "seat": seat_role,
+            "why": f"부른 뒤 {int((now - since) // 60)}분이 지나도록 판정도 생존 확인도 없다",
+            "evidence": dict(w)}
+
+
+def plan_wake(state, now, cfg, active, label):
+    """좌석을 부를지 정한다. (종류, 문구) 또는 (None, None).
+    rows: 지난 부름 뒤에 생긴 행이 있고 최소 간격이 지났다. pol: 오래 조용했고 레인에 활동이 있다."""
+    w = state.get("seat_wake") or {}
+    last = w.get("t")
+    pending = state.get("rows", {})
+    newest = max([int(r[1:]) for r in pending] or [0])
+    gap = cfg.get("seat_wake_min_gap_secs", 1800)
+    tool = "EZERagent_overseer.py"
+    if newest > int(w.get("max_row", 0)) and (last is None or now - last >= gap):
+        return "rows", (f"[감독 점검기 {label}] 읽을 행 {len(pending)}건 — {tool} rows 로 읽고 "
+                        f"행마다 {tool} grade --row <번호> --grade <등급> --why <근거>")
+    quiet_since = max(float(last or 0), float(state.get("seat_last_line_t", 0)),
+                      float(state.get("first_round_t", now)))
+    if active and now - quiet_since >= cfg.get("proof_of_life_secs", 21600):
+        return "pol", f"[감독 점검기 {label}] 생존 확인 — 한 줄만: {tool} grade --checkin"
+    return None, None
+
+
+def verified_caller_roles():
+    """이 프로세스를 부른 pane 의 역할들 — 데몬이 커널의 peer pid 로 확인한 값이다(env 주장이 아니다).
+    pane 밖이거나 확인할 수 없으면 (None, 사유)."""
+    exe = os.environ.get("EZERAGENT_BIN") or "EZERagent"
+    try:
+        out = subprocess.run([exe, "identify"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, f"{type(e).__name__}: {e}"
+    if out.returncode != 0:
+        return None, (out.stderr.strip() or f"identify exit {out.returncode}")[:300]
+    try:
+        v = json.loads(out.stdout).get("caller_verified")
+    except (ValueError, AttributeError):
+        return None, "identify 출력을 읽을 수 없다"
+    if not isinstance(v, dict):
+        return None, "데몬이 호출자를 pane 으로 확인하지 못했다(pane 밖 호출이거나 구버전 데몬)"
+    return v, None
 
 
 # ───────────────────────── 회차 ─────────────────────────
@@ -782,7 +1013,33 @@ def cmd_round(a):
     if state_note:
         notes.append(state_note)
 
+    head_role = cfg.get("head_role", "master")
+    seat_role = cfg.get("seat_role", "overseer")
+    tick = cfg.get("tick_secs", 600)
+    state.setdefault("first_round_t", now)
+
+    # 거른 회차 — 원장에만 적는다(밤새 꺼 둔 기계가 매일 알림이 되면 아무도 읽지 않는다).
+    # 데몬이 그 사이 살아 있었는데 걸렀다면 따로 적는다: 좌석이 원장을 읽고 신고할 근거가 된다.
+    missed, daemon_was_up = 0, None
+    last_round = state.get("last_round_t")
+    if last_round is not None:
+        missed = max(0, int(round((now - last_round) / tick)) - 1)
+        if missed:
+            started = (status.get("daemon") or {}).get("started_at")
+            daemon_was_up = isinstance(started, (int, float)) and started <= last_round
+            if daemon_was_up:
+                notes.append(f"점검 회차 {missed}회를 걸렀다 — 그 사이 데몬은 살아 있었다")
+    state["last_round_t"] = now
+
+    # 좌석이 원장에 남긴 줄(판정·생존 확인·신고)을 먼저 읽는다 — 이번 회차의 '응답 없음' 판정이 이것에 달렸다.
+    seat_found, seat_graded = consume_seat_lines(ledger.read_entries(ledger_path()), state, seat_role)
+    seat = seat_of(status, cfg)
+
     conds, rows, staff = observe(status, topology, cfg)
+    if seat is not None:
+        un = unanswered_cond(state, now, cfg)
+        if un:
+            conds[f"unanswered:{seat_role}"] = un
     new, closed, state2 = decide(conds, state, now, cfg)
 
     # 세션 기록 판정 — 한 번 일어난 일이라 지속을 보지 않는다(읽은 자리를 기억해 한 번만 판정).
@@ -799,28 +1056,52 @@ def cmd_round(a):
                     "why": f"검증 명령의 출력을 버리거나 실패를 삼킨 것 {len(hits)}건",
                     "count": len(hits), "evidence": hits})
         state2["next_finding"] += 1
+    model = None
+    if seat is not None:
+        model, mf = check_seat_model(seat, state2, cfg)
+        if mf:
+            seat_found.append(mf)
+    for f in seat_found:  # 좌석의 판정·신고와 모델 확인 — 한 번 일어난 일이라 에피소드가 없다
+        f["finding"] = f"F{state2['next_finding']:04d}"
+        state2["next_finding"] += 1
+        new.append(f)
+    new_rows, cleared_rows = register_rows(rows, state2, now)
 
     for f in new:  # 증거는 줄이지 않고 발견 파일에 전부 남긴다
         write_atomic(os.path.join(ov_dir(), "findings", f["finding"] + ".json"),
                      dict(f, t=now, t_iso=ledger.now_iso()))
 
     # 전달 — 등급별 경로는 코드에 고정돼 있다.
-    head_role = cfg.get("head_role", "master")
     is_dept, label = lane_of(status)
     renotify = state2.pop("_renotify", [])
     now_items = [f for f in new if f["grade"] in NOW_GRADES] + renotify
     head_down = f"down:{head_role}" in conds
-    messages = send_planned(plan_messages(now_items, head_down, head_role, is_dept, label),
+    messages = send_planned(plan_messages(now_items, head_down, head_role, is_dept, label, seat_role),
                             "NOW", head_role, is_dept)
     today = time.strftime("%Y-%m-%d", time.localtime(now))
     daily = state2.setdefault("daily", {})
     for f in new:
         if f["grade"] in DAILY_GRADES:
-            dest = receiver_of(f["seat"], head_role, is_dept)
+            dest = receiver_of(f["seat"], head_role, is_dept, seat_role)
             bucket = daily.setdefault(today, {}).setdefault(dest, {})
             bucket[f["seat"]] = bucket.get(f["seat"], 0) + int(f.get("count", 1))
     messages += send_planned(daily_digests(state2, today, head_role, is_dept, label),
                              "DAILY", head_role, is_dept)
+    # 좌석 부르기 — 좌석이 있을 때만. 부른 뒤로는 답(판정·생존 확인)을 기다린다.
+    wake = None
+    if seat is not None:
+        kind, text = plan_wake(state2, now, cfg, lane_active(staff, cfg), label)
+        if kind:
+            ok, err = deliver("seat", text, head_role, is_dept, seat_role)
+            wake = {"class": "WAKE", "dest": "seat", "kind": kind, "delivered": ok,
+                    **({"error": err} if not ok else {})}
+            messages.append(wake)
+            if ok:  # 닿지 못한 부름은 부른 것이 아니다 — 다음 회차에 다시 시도한다
+                w = state2.setdefault("seat_wake", {})
+                w["t"] = now
+                w["max_row"] = max([int(r[1:]) for r in state2.get("rows", {})] or [w.get("max_row", 0)])
+                if w.get("awaiting_since") is None:
+                    w["awaiting_since"] = now
     write_atomic(state_path(), state2)
 
     by_role = {}
@@ -846,13 +1127,22 @@ def cmd_round(a):
         "newly_watched_seats": tstats["new_seats"],
         "lane": label,
         "messages": messages,
-        "clean": not conds and not rows and not t_find and not sloppy,
+        "rows_new": new_rows,
+        "rows_cleared": cleared_rows,
+        "rows_pending": len(state2.get("rows", {})),
+        "seat": {"present": seat is not None, "model": model,
+                 "awaiting_since": (state2.get("seat_wake") or {}).get("awaiting_since")},
+        "seat_grades": seat_graded,
+        "missed_ticks": missed,
+        "daemon_was_up_during_gap": daemon_was_up,
+        "clean": not conds and not rows and not t_find and not sloppy and not seat_found,
         "notes": notes,
     }
     _append_ledger(line)
     print(json.dumps({k: line[k] for k in ("lane", "seats", "new_findings", "open_episodes", "closed",
-                                            "rows_for_seat", "transcripts_read", "commands_seen",
-                                            "reports_seen", "messages", "clean", "notes")},
+                                            "rows_for_seat", "rows_new", "rows_pending", "seat",
+                                            "seat_grades", "transcripts_read", "commands_seen",
+                                            "reports_seen", "messages", "missed_ticks", "clean", "notes")},
                      ensure_ascii=False))
     return EXIT_OK
 
@@ -867,12 +1157,19 @@ def cmd_ledger(a):
     return EXIT_OK
 
 
+def _is_id(x, letter):
+    return isinstance(x, str) and len(x) == 5 and x[0] == letter and x[1:].isdigit()
+
+
 def cmd_show(a):
-    fid = a.finding
-    if not (len(fid) == 5 and fid[0] == "F" and fid[1:].isdigit()):
-        print("오류: 발견 번호는 F0001 형식이다", file=sys.stderr)
+    if bool(a.finding) == bool(a.row):
+        print("오류: --finding F0001 또는 --row R0001 중 하나를 준다", file=sys.stderr)
         return EXIT_USAGE
-    p = os.path.join(ov_dir(), "findings", fid + ".json")
+    fid = a.finding or a.row
+    if not _is_id(fid, "F" if a.finding else "R"):
+        print("오류: 번호는 F0001(발견) 또는 R0001(행) 형식이다", file=sys.stderr)
+        return EXIT_USAGE
+    p = os.path.join(ov_dir(), "findings" if a.finding else "rows", fid + ".json")
     try:
         with open(p, encoding="utf-8") as f:
             print(f.read())
@@ -880,6 +1177,87 @@ def cmd_show(a):
     except FileNotFoundError:
         print(f"없음: {fid}", file=sys.stderr)
         return EXIT_FAIL
+
+
+def cmd_rows(_a):
+    """감독관 좌석이 읽을 행(아직 판정하지 않은 것). 증거 전부는 show --row 로 본다."""
+    state, note = load_state()
+    if note:
+        print(f"주의: {note}", file=sys.stderr)
+    rows = [state["rows"][k] for k in sorted(state.get("rows", {}))]
+    print(json.dumps({"pending": rows, "grades": list(SEAT_GRADES),
+                      "how": "show --row <번호> 로 증거를 읽고 grade --row <번호> --grade <등급> --why <근거>"},
+                     ensure_ascii=False, indent=1))
+    return EXIT_OK
+
+
+class _Already(Exception):
+    pass
+
+
+def cmd_grade(a):
+    """감독관 좌석의 **유일한** 쓰기 경로 — 원장에 한 줄. 부른 pane 이 감독관 좌석인지 데몬에 확인한다:
+    감시받는 좌석이 자기 행을 스스로 CLEAN 으로 닫을 수 있으면 행 제도가 무의미하다."""
+    modes = [bool(a.checkin), bool(a.twin_missed), bool(a.row)]
+    if sum(modes) != 1:
+        print("오류: --row <번호> --grade <등급> · --checkin · --twin-missed 중 정확히 하나", file=sys.stderr)
+        return EXIT_USAGE
+    why = " ".join((a.why or "").split())[:500]
+    if a.row:
+        if not _is_id(a.row, "R") or a.grade not in SEAT_GRADES:
+            print(f"오류: --row R0001 --grade {'|'.join(SEAT_GRADES)}", file=sys.stderr)
+            return EXIT_USAGE
+        if a.grade != "CLEAN" and not why:
+            print("오류: CLEAN 이 아닌 등급에는 --why(근거)가 필요하다 — 받는 사람이 읽을 한 줄이다", file=sys.stderr)
+            return EXIT_USAGE
+    if a.twin_missed and not why:
+        print("오류: --twin-missed 에는 --why(무엇을 보고 멈췄다고 하는가)가 필요하다", file=sys.stderr)
+        return EXIT_USAGE
+    if not _ledger_ok():
+        return EXIT_LEDGER
+    cfg = load_cfg()
+    seat_role = cfg.get("seat_role", "overseer")
+    who, err = verified_caller_roles()
+    if who is None or not any(role_in(r, [seat_role + "*"]) for r in who.get("roles", [])):
+        print(json.dumps({"status": "refused",
+                          "why": "판정은 감독관 좌석만 적는다" + (f" — {err}" if err else ""),
+                          "caller": who}, ensure_ascii=False), file=sys.stderr)
+        return EXIT_FAIL
+    by = {"surface_ref": who.get("surface_ref"), "roles": who.get("roles")}
+    now = time.time()
+    base = {"t": now, "t_iso": ledger.now_iso(), "by": by}
+    if a.checkin:
+        payload = dict(base, type="seat_checkin")
+    elif a.twin_missed:
+        payload = dict(base, type="twin_missed", why=why)
+    else:
+        try:
+            with open(os.path.join(rows_dir(), a.row + ".json"), encoding="utf-8") as f:
+                row = json.load(f)
+        except (OSError, ValueError):
+            print(json.dumps({"status": "refused", "why": f"그런 행이 없다: {a.row}"}, ensure_ascii=False),
+                  file=sys.stderr)
+            return EXIT_FAIL
+        payload = dict(base, type="seat_grade", row=a.row, seat=row.get("seat"), kind=row.get("kind"),
+                       grade=a.grade, why=why)
+
+    def decide_line(entries):
+        if payload["type"] == "seat_grade":
+            for e in entries:  # 같은 행·같은 등급은 한 번만 — 두 번째 발견도, 두 번째 알림도 만들지 않는다
+                q = e.get("payload") or {}
+                if q.get("type") == "seat_grade" and q.get("row") == payload["row"] \
+                        and q.get("grade") == payload["grade"]:
+                    raise _Already()
+        return payload, {"t": payload["t"], "type": payload["type"]}
+
+    try:
+        ledger.append_sealed(ledger_path(), decide_line)
+    except _Already:
+        print(json.dumps({"status": "already", "row": a.row, "grade": a.grade}, ensure_ascii=False))
+        return EXIT_OK
+    print(json.dumps({"status": "recorded", **{k: payload[k] for k in payload if k not in ("t", "by")}},
+                     ensure_ascii=False))
+    return EXIT_OK
 
 
 def main(argv=None):
@@ -895,9 +1273,21 @@ def main(argv=None):
     c.add_argument("--tail", type=int, default=0)
     c.set_defaults(fn=cmd_ledger)
 
-    c = sub.add_parser("show", help="발견 파일(증거 전부) 출력")
-    c.add_argument("--finding", required=True, help="F0001")
+    c = sub.add_parser("show", help="발견 또는 행의 증거 전부 출력")
+    c.add_argument("--finding", help="F0001")
+    c.add_argument("--row", help="R0001")
     c.set_defaults(fn=cmd_show)
+
+    c = sub.add_parser("rows", help="감독관 좌석이 읽을 행(미판정)")
+    c.set_defaults(fn=cmd_rows)
+
+    c = sub.add_parser("grade", help="감독관 좌석의 판정·생존 확인·신고(원장에 한 줄)")
+    c.add_argument("--row", help="R0001")
+    c.add_argument("--grade", help="|".join(SEAT_GRADES))
+    c.add_argument("--why", help="근거 한 줄")
+    c.add_argument("--checkin", action="store_true", help="생존 확인 한 줄")
+    c.add_argument("--twin-missed", action="store_true", help="점검기가 멈췄다는 신고")
+    c.set_defaults(fn=cmd_grade)
 
     a = p.parse_args(argv)
     return a.fn(a)
