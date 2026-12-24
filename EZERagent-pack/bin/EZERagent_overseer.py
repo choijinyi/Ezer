@@ -781,6 +781,7 @@ def daily_digests(state, today, head_role, is_dept, label):
 # (상태 파일은 회차만 쓴다 — 두 쓰는 이가 한 파일을 다투지 않는다). 다음 회차가 그 줄을 읽어 전달한다.
 SEAT_GRADES = ("IDLE", "STOPPED", "SLOPPY", "FALSE_REPORT", "CLEAN")
 _ROW_KEYS_MAX = 1000
+_ROWS_PENDING_MAX = 200  # 좌석이 없으면 행은 쌓이기만 한다 — 상태 파일이 끝없이 자라지 않게 오래된 것부터 접는다
 
 
 def rows_dir():
@@ -797,8 +798,9 @@ def row_key(r):
 
 
 def register_rows(rows, state, now):
-    """이번 회차의 행을 등록한다. (새 행 번호들, 조건이 풀려 접은 행 번호들). state 를 고친다.
-    증거는 줄이지 않고 행 파일(rows/R0001.json)에 전부 남긴다."""
+    """이번 회차의 행을 등록한다. (새 행 번호들, 접은 행 번호들). state 를 고친다.
+    접는 경우는 둘이다: 조건이 풀렸다 · 미판정이 한도를 넘어 가장 오래된 것부터 밀려났다.
+    증거는 줄이지 않고 행 파일(rows/R0001.json)에 전부 남긴다(접어도 파일은 남는다)."""
     keys = state.setdefault("row_keys", {})
     pending = state.setdefault("rows", {})
     nxt = int(state.get("next_row", 1))
@@ -822,6 +824,9 @@ def register_rows(rows, state, now):
         rid = keys.pop(k)  # 조건이 풀렸다 — 다시 생기면 새 행이다
         if pending.pop(rid, None) is not None:
             cleared.append(rid)
+    for rid in sorted(pending)[: max(0, len(pending) - _ROWS_PENDING_MAX)]:
+        del pending[rid]
+        cleared.append(rid)
     for k in sorted(keys, key=lambda x: keys[x])[: max(0, len(keys) - _ROW_KEYS_MAX)]:
         del keys[k]
     state["next_row"] = nxt

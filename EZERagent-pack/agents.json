@@ -82,8 +82,10 @@
     "master": "directives/MASTER_DIRECTIVE.md",
     "worker": "directives/WORKER_DIRECTIVE.md",
     "cso": "directives/CSO_DIRECTIVE.md",
-    "reviewer": "directives/REVIEWER_DIRECTIVE.md"
+    "reviewer": "directives/REVIEWER_DIRECTIVE.md",
+    "overseer": "directives/OVERSEER_DIRECTIVE.md"
   },
+  "_overseer_doc": "감독관 좌석은 의무 노드가 아니다(EZERagent boot 가 띄우지 않는다) — 원할 때 `EZERagent launch-agent --role overseer --agent claude`. 코드 점검기(bin/EZERagent_overseer.py)는 좌석 없이도 데몬이 10분마다 돌린다(EZERAGENT_NO_OVERSEER=1 로 끔). 좌석의 모델은 claude 어댑터 + Haiku 로 코드가 고정한다(launch-agent 가 --model 을 붙이고, 다른 어댑터·이미 모델을 지정한 cmd 는 거부).",
   "_tier_nodes": {
     "_comment": "tier 등급 → slow 작업 권장 노드/사고규약. P1 suggested_node 결정론 소스. cost_tier 값은 D3 cost.rs 사후 실측이 진실 — 이건 라우팅 힌트일 뿐 강제 아님. heavy=항상 Opus 불변(강등 경로 없음).",
     "trivial":  { "node": "worker",  "rsi": "min",  "note": "워커 위임·라운드 최소(단순 작업)" },

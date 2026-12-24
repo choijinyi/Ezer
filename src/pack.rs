@@ -1402,6 +1402,9 @@ pub fn role_directive_path(role: &str) -> Option<PathBuf> {
         r if r.starts_with("worker") => "WORKER_DIRECTIVE.md",
         r if r.starts_with("cso") => "CSO_DIRECTIVE.md",
         r if r.starts_with("reviewer") => "REVIEWER_DIRECTIVE.md",
+        // 감독관 좌석은 자기 지침만 받는다 — 미지 역할의 WORKER 폴백으로 떨어지면
+        // 지켜보라고 띄운 좌석이 일을 하기 시작한다.
+        r if r.starts_with("overseer") => "OVERSEER_DIRECTIVE.md",
         _ => return None,
     };
     Some(pack_dir().join("directives").join(file))
@@ -1421,6 +1424,18 @@ mod tests {
     fn dir_file(role: &str) -> Option<String> {
         role_directive_path(role)
             .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn role_directive_overseer_has_its_own_file() {
+        for role in ["overseer", "overseer-2"] {
+            assert_eq!(dir_file(role).as_deref(), Some("OVERSEER_DIRECTIVE.md"), "role={role}");
+        }
+        // 지침 파일이 팩에 실제로 실려 있어야 한다 — 없으면 좌석 기동이 지침 없이 실패한다.
+        assert!(
+            PACK_ALL.iter().any(|(p, _)| *p == "directives/OVERSEER_DIRECTIVE.md"),
+            "OVERSEER_DIRECTIVE.md 가 팩에 임베드되지 않았다"
+        );
     }
 
     #[test]

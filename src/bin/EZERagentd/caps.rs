@@ -148,6 +148,17 @@ mod tests {
     }
 
     #[test]
+    fn overseer_has_no_capability_at_all() {
+        // 감독관 좌석은 보기만 한다 — 데몬 매개 변형 경로에서 미지 역할과 같이 deny-by-default.
+        // (에이전트 내부 도구는 role-capability-gate.sh 가, 송신은 acl.json 이 따로 막는다.)
+        for r in ["overseer", "overseer-2"] {
+            let c = Caps::for_role(Some(r));
+            assert!(!c.can_mutate(), "{r} must not mutate");
+            assert!(!c.allows(Cap::Edit) && !c.allows(Cap::Commit) && !c.allows(Cap::WriteShell), "{r}");
+        }
+    }
+
+    #[test]
     fn worker_master_cso_full() {
         for r in ["worker", "worker-2", "master", "cso"] {
             let c = Caps::for_role(Some(r));

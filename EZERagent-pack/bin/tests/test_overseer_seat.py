@@ -171,6 +171,22 @@ def t1_rows(root):
     o = rnd(root, status(seat("master"), idle()))
     check("다시 생기면 새 행이다", o["rows_new"] == ["R0002"], str(o))
     check("접힌 행의 증거 파일은 남는다", os.path.exists(os.path.join(root, "ov", "rows", "R0001.json")))
+    with tempfile.TemporaryDirectory() as r2:
+        old = os.environ.get("EZERAGENT_OVERSEER_DIR")
+        os.environ["EZERAGENT_OVERSEER_DIR"] = os.path.join(r2, "ov")
+        try:
+            st = {}
+            many = [{"kind": "claim-path-absent", "seat": "worker", "why": "w", "evidence": {"n": i}} for i in range(ov._ROWS_PENDING_MAX + 5)]
+            new_ids, cleared = ov.register_rows(many, st, 1.0)
+            check("좌석 없이 쌓인 미판정 행은 한도에서 오래된 것부터 접는다",
+                  len(st["rows"]) == ov._ROWS_PENDING_MAX and cleared == ["R0001", "R0002", "R0003", "R0004", "R0005"]
+                  and "R0001" not in st["rows"] and new_ids[-1] in st["rows"], str((len(st["rows"]), cleared)))
+            check("밀려난 행도 증거 파일은 남는다", os.path.exists(os.path.join(r2, "ov", "rows", "R0001.json")))
+        finally:
+            if old is None:
+                del os.environ["EZERAGENT_OVERSEER_DIR"]
+            else:
+                os.environ["EZERAGENT_OVERSEER_DIR"] = old
 
 
 def t2_who_may_grade(root):

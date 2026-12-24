@@ -4442,15 +4442,18 @@ fn compose_directive(role: &str) -> Result<String, String> {
         directive.push_str("\n\n■ RSI_LEARNING_DIRECTIVE.md (5번째 절대지침 — 학습 루프)\n");
         directive.push_str(&rsi);
     }
+    // 감독관 좌석은 자기 지침만 받는다: 운영 헌장·장기기억·스킬 색인은 '일하는 좌석'의 것이고,
+    // 부를 때마다 깨는 작은 모델 좌석에 싣기엔 길다. 안전핵 재선언(아래)은 그대로 붙는다.
+    let lean = role.starts_with("overseer");
     let soul_path = dir.join("soul.md");
-    if let Ok(soul) = std::fs::read_to_string(&soul_path) {
+    if let (false, Ok(soul)) = (lean, std::fs::read_to_string(&soul_path)) {
         directive.push_str("\n\n■ soul.md (운영 헌장)\n");
         directive.push_str(&soul);
     }
     // 장기메모리 색인 동봉 — 본문(1파일 1사실)은 필요 시 해당 파일을 읽어 점진 로드.
     // 헤더에 절대경로를 박는다: 노드가 본문 읽기·증류 쓰기 위치를 추론하지 않게(결정론).
     let memory_path = dir.join("memory/MEMORY.md");
-    if let Ok(memory) = std::fs::read_to_string(&memory_path) {
+    if let (false, Ok(memory)) = (lean, std::fs::read_to_string(&memory_path)) {
         directive.push_str(&format!(
             "\n\n■ 장기메모리 색인 ({} — 노드 공유 의미 기억 · 증류는 bin/EZERagent_memory.py add)\n",
             memory_path.display()
@@ -4487,7 +4490,7 @@ fn compose_directive(role: &str) -> Result<String, String> {
     for (name, desc) in scan_skills(&EZERagent::pack::local_dir().join("skills")) {
         skill_index.insert(name, (desc, true)); // 동명 → local 이 이긴다(shadowing)
     }
-    if !skill_index.is_empty() {
+    if !skill_index.is_empty() && !lean {
         directive.push_str("\n\n■ 보유 스킬 색인 (본문: `EZERagent skill show <name>`)\n");
         for (name, (desc, local)) in &skill_index {
             directive.push_str(&format!(
@@ -4697,6 +4700,32 @@ fn apply_config_dir_override(
 }
 
 /// launch-agent(새 surface)와 node-recover(기존 surface 재기동)가 공유한다.
+/// 감독관 좌석의 모델. 회차마다 깨어나는 좌석이라 비용이 곧 설계의 일부다 — 설정이 아니라 규칙이다.
+/// 점검기(EZERagent_overseer.py)가 좌석의 세션 기록에서 같은 모델군인지 다시 확인한다.
+const OVERSEER_MODEL: &str = "claude-haiku-5-5";
+
+/// 역할이 overseer* 이면 기동 명령에 모델을 못박는다. 그 외 역할은 명령을 그대로 돌려준다.
+/// 거부: claude 가 아닌 어댑터(모델을 지정할 방법이 다르다) · 어댑터 명령이 이미 모델을 지정함
+/// (두 번 지정되면 어느 쪽이 이기는지가 CLI 구현에 달린다 — 추측하지 않고 멈춘다).
+fn overseer_launch_cmd(role: &str, agent: &str, cmd: &str) -> Result<String, String> {
+    if !role.starts_with("overseer") {
+        return Ok(cmd.to_string());
+    }
+    if agent != "claude" {
+        return Err(format!(
+            "역할 {role} 은 claude 어댑터로만 뜬다(모델 {OVERSEER_MODEL} 고정) — \
+             `EZERagent launch-agent --role {role} --agent claude`"
+        ));
+    }
+    if cmd.split_whitespace().any(|w| w == "--model" || w.starts_with("--model=") || w == "-m") {
+        return Err(format!(
+            "agents.json 의 claude cmd 가 이미 모델을 지정한다 — 감독관 좌석의 모델({OVERSEER_MODEL})은 \
+             코드가 정한다. cmd 에서 모델 지정을 빼라."
+        ));
+    }
+    Ok(format!("{cmd} --model {OVERSEER_MODEL}"))
+}
+
 fn boot_agent_on_surface(
     sid: u64,
     role: &str,
@@ -4711,6 +4740,7 @@ fn boot_agent_on_surface(
     config_dir: Option<&str>,
 ) -> Result<(), String> {
     let mut cmd = spec["cmd"].as_str().ok_or("agent cmd missing")?.to_string();
+    cmd = overseer_launch_cmd(role, agent, &cmd)?;
     if resume {
         if let Some(arg) = spec["resume_arg"].as_str() {
             // T2-6 resume 어댑터: 대화 기억 복원 플래그 (예: claude --continue).
@@ -10066,6 +10096,31 @@ mod tests {
     }
 
     /// 오버라이드 파일 부재 시 오버라이드/안전핵 블록 모두 미등장(회귀 0).
+    #[test]
+    fn overseer_launch_cmd_pins_model_only_for_overseer() {
+        let base = "claude --dangerously-skip-permissions";
+        // 다른 역할은 한 글자도 바뀌지 않는다.
+        for role in ["master", "worker", "worker-2", "cso", "reviewer-codex"] {
+            assert_eq!(overseer_launch_cmd(role, "claude", base).unwrap(), base, "role={role}");
+            assert_eq!(overseer_launch_cmd(role, "codex", "codex").unwrap(), "codex");
+        }
+        for role in ["overseer", "overseer-2"] {
+            assert_eq!(
+                overseer_launch_cmd(role, "claude", base).unwrap(),
+                format!("{base} --model {OVERSEER_MODEL}")
+            );
+            // claude 가 아닌 어댑터는 거부 — 큰 모델 좌석이 감독관 이름으로 뜨지 않는다.
+            for agent in ["codex", "gemini", "grok"] {
+                assert!(overseer_launch_cmd(role, agent, "x").is_err(), "{role}/{agent}");
+            }
+            // 어댑터 명령이 이미 모델을 지정하면 거부(어느 쪽이 이기는지 추측하지 않는다).
+            for cmd in ["claude --model opus", "claude --model=opus", "claude -m opus"] {
+                assert!(overseer_launch_cmd(role, "claude", cmd).is_err(), "{cmd}");
+            }
+        }
+        assert!(OVERSEER_MODEL.starts_with("claude-haiku"), "점검기의 모델군 확인(seat_model)과 어긋난다");
+    }
+
     #[test]
     fn compose_directive_no_override_is_noop() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

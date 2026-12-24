@@ -144,6 +144,8 @@ async fn main() {
     usage::spawn_agy_collector(Arc::clone(&daemon));
     // CC "🏢 오피스" 탭의 상시 가용성 — 메타버스 오피스 브리지(127.0.0.1:8672) 자동기동.
     spawn_office_bridge(crate::state::state_dir(&socket_path));
+    // 감독 점검기 — 이 레인(본부·부서 공통)의 좌석을 정해진 주기로 기록만 보고 판정한다.
+    spawn_overseer_rounds(socket_path.clone());
     // C0: 채널 부팅 재조정(고아 선-kill→새 토큰 재스폰) — 이벤트버스·state 준비 후(§2.1-2).
     // 불사조 복원 프로토콜의 "채널 재조정" 단계. 그 다음 주기 sweep(재배달·타임아웃·재스폰) 등록.
     channels::reconcile(&daemon);
@@ -548,6 +550,95 @@ fn spawn_office_bridge(state_dir: std::path::PathBuf) {
                 Err(e) => eprintln!("[EZERagentd] office-bridge spawn failed: {e}"),
             }
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
+}
+
+/// 감독 점검기 한 회차의 실행 계획(순수 — 테스트 대상). 팩에 점검기가 없으면(구팩) None.
+/// 셸 문자열을 거치지 않고 인자 배열로 띄운다(OS별 셸 문법 차이·인용 문제를 만들지 않는다).
+/// env: 점검기가 **이 데몬**을 보게 소켓을 못박고(부서 데몬의 점검이 본부를 보면 안 된다),
+/// 사이드카 CLI 절대경로를 넘기고(GUI 기동 데몬의 PATH 에는 EZERagent 가 없을 수 있다),
+/// 자식 CLI 가 라이벌 데몬을 autostart 하지 못하게 한다.
+fn overseer_round_plan(
+    pack_dir: &std::path::Path,
+    exe_dir: &std::path::Path,
+    socket: &std::path::Path,
+) -> Option<(String, Vec<String>, Vec<(String, String)>)> {
+    let script = pack_dir.join("bin").join("EZERagent_overseer.py");
+    if !script.is_file() {
+        return None;
+    }
+    let python = bundled_python3(exe_dir).unwrap_or_else(|| "python3".to_string());
+    let mut env = vec![
+        ("EZERAGENT_SOCKET".to_string(), socket.to_string_lossy().into_owned()),
+        ("EZERAGENT_PACK_DIR".to_string(), pack_dir.to_string_lossy().into_owned()),
+        ("EZERAGENT_NO_AUTOSTART".to_string(), "1".to_string()),
+        ("PYTHONUTF8".to_string(), "1".to_string()),
+    ];
+    let cli = exe_dir.join(if cfg!(windows) { "EZERagent.exe" } else { "EZERagent" });
+    if cli.is_file() {
+        env.push(("EZERAGENT_BIN".to_string(), cli.to_string_lossy().into_owned()));
+    }
+    Some((python, vec![script.to_string_lossy().into_owned(), "round".to_string()], env))
+}
+
+/// 점검 주기(초) — 임계값 파일의 tick_secs 를 쓴다(점검기의 '거른 회차' 계산과 한 숫자를 본다).
+/// 읽을 수 없으면 600. 60초 미만은 60으로 올린다(오타 하나가 데몬을 바쁘게 돌리지 않게).
+fn overseer_tick_secs(pack_dir: &std::path::Path) -> u64 {
+    std::fs::read_to_string(pack_dir.join("resources").join("overseer_thresholds.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("tick_secs").and_then(|t| t.as_u64()))
+        .unwrap_or(600)
+        .max(60)
+}
+
+/// 감독 점검기를 주기로 돌린다(코드만 돈다 — 모델 호출 없음). 감독관 **좌석**은 여기서 띄우지 않는다:
+/// 좌석은 원할 때 `EZERagent launch-agent --role overseer --agent claude` 로 띄우고, 없으면 점검기 혼자 돈다.
+/// EZERAGENT_NO_OVERSEER=1 로 끈다. 한 회차는 120초에서 끊는다(멈춘 점검이 다음 회차를 막지 않게).
+fn spawn_overseer_rounds(socket_path: std::path::PathBuf) {
+    if EZERagent::env_compat("EZERAGENT_NO_OVERSEER").map(|v| v == "1").unwrap_or(false) {
+        eprintln!("[EZERagentd] overseer rounds skipped (EZERAGENT_NO_OVERSEER=1)");
+        return;
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    tokio::spawn(async move {
+        loop {
+            let pack_dir = EZERagent::pack::pack_dir();
+            tokio::time::sleep(std::time::Duration::from_secs(overseer_tick_secs(&pack_dir))).await;
+            let Some((program, args, env)) = overseer_round_plan(&pack_dir, &exe_dir, &socket_path) else {
+                continue; // 구팩 — 다음 팩 업데이트가 채운다
+            };
+            let mut cmd = tokio::process::Command::new(&program);
+            cmd.args(&args)
+                .envs(env)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            if let Some(newp) =
+                EZERagent::runtime_prefixed_path(&exe_dir, &std::env::var("PATH").unwrap_or_default())
+            {
+                cmd.env("PATH", newp);
+            }
+            {
+                use crate::state::HideConsole;
+                cmd.hide_console();
+            }
+            match tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output()).await {
+                Ok(Ok(out)) if out.status.success() => {}
+                // 실패한 회차는 점검기가 자기 원장에 남긴다(round_failed). 여기서는 데몬 로그에 꼬리만.
+                Ok(Ok(out)) => eprintln!(
+                    "[EZERagentd] overseer round exit={:?}: {}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr).chars().take(300).collect::<String>()
+                ),
+                Ok(Err(e)) => eprintln!("[EZERagentd] overseer round spawn failed: {e}"),
+                Err(_) => eprintln!("[EZERagentd] overseer round timed out (120s) — killed"),
+            }
         }
     });
 }
@@ -2511,6 +2602,47 @@ mod auto_restore_tests {
     }
 
     /// ★B3: 동봉 runtime 이 없으면 program 은 "python3" 리터럴(PATH 폴백).
+    #[test]
+    fn overseer_round_plan_targets_this_daemon_and_skips_old_packs() {
+        let td = std::env::temp_dir().join(format!("EZERagent-ovplan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        let (pack, bin) = (td.join("pack"), td.join("bin"));
+        std::fs::create_dir_all(pack.join("bin")).unwrap();
+        std::fs::create_dir_all(pack.join("resources")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let sock = td.join("EZERagent-dept-x").join("EZERagent.sock");
+        // 구팩(점검기 없음) → 계획 없음(조용히 건너뛴다).
+        assert!(super::overseer_round_plan(&pack, &bin, &sock).is_none());
+        std::fs::write(pack.join("bin").join("EZERagent_overseer.py"), "").unwrap();
+        let (program, args, env) = super::overseer_round_plan(&pack, &bin, &sock).unwrap();
+        assert_eq!(program, "python3", "동봉 python 이 없으면 리터럴 폴백");
+        assert_eq!(args.len(), 2);
+        assert!(args[0].ends_with("EZERagent_overseer.py") && args[1] == "round");
+        let get = |k: &str| env.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+        // ★부서 데몬의 점검은 자기 레인을 본다 — 소켓을 못박지 않으면 본부를 본다.
+        assert_eq!(get("EZERAGENT_SOCKET").as_deref(), Some(sock.to_string_lossy().as_ref()));
+        assert_eq!(get("EZERAGENT_PACK_DIR").as_deref(), Some(pack.to_string_lossy().as_ref()));
+        assert_eq!(get("EZERAGENT_NO_AUTOSTART").as_deref(), Some("1"));
+        assert_eq!(get("EZERAGENT_BIN"), None, "사이드카 CLI 가 없으면 넘기지 않는다(PATH 폴백)");
+        let cli = bin.join(if cfg!(windows) { "EZERagent.exe" } else { "EZERagent" });
+        std::fs::write(&cli, "").unwrap();
+        let (_, _, env) = super::overseer_round_plan(&pack, &bin, &sock).unwrap();
+        assert_eq!(
+            env.iter().find(|(a, _)| a == "EZERAGENT_BIN").map(|(_, v)| v.as_str()),
+            Some(cli.to_string_lossy().as_ref())
+        );
+        // 주기: 파일 없음 600 · 값 반영 · 60초 미만은 60.
+        assert_eq!(super::overseer_tick_secs(&pack), 600);
+        let th = pack.join("resources").join("overseer_thresholds.json");
+        std::fs::write(&th, r#"{"tick_secs": 900}"#).unwrap();
+        assert_eq!(super::overseer_tick_secs(&pack), 900);
+        std::fs::write(&th, r#"{"tick_secs": 1}"#).unwrap();
+        assert_eq!(super::overseer_tick_secs(&pack), 60);
+        std::fs::write(&th, "깨진 파일").unwrap();
+        assert_eq!(super::overseer_tick_secs(&pack), 600);
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
     #[test]
     fn b3_no_bundled_python_falls_back_to_literal() {
         let dir = std::env::temp_dir().join(format!("EZERagent-b3-nolit-{}", std::process::id()));
