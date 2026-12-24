@@ -15,6 +15,7 @@ pub mod wire;
 pub mod factory_reset;
 pub mod team_create;
 pub mod team_spec;
+pub mod title;
 #[cfg(target_os = "macos")]
 pub mod launchd;
 

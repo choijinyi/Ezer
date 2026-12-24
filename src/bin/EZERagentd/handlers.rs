@@ -1225,8 +1225,13 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
             let Some(sid) = resolve_surface_id(&params) else {
                 return Reply::Single(err_response(&id, "invalid_params", "missing surface_id"));
             };
-            let Some(title) = param_str(&params, "title") else {
+            let Some(raw_title) = param_str(&params, "title") else {
                 return Reply::Single(err_response(&id, "invalid_params", "missing title"));
+            };
+            // 정화는 데몬에서 한다 — CLI 를 거치지 않는 호출(GUI·직접 RPC)도 같은 규칙을 받는다.
+            let title = match EZERagent::title::sanitize_title(&raw_title) {
+                Ok(t) => t,
+                Err(e) => return Reply::Single(err_response(&id, "invalid_params", &e)),
             };
             let Some(surface) = daemon.get_surface(sid) else {
                 return Reply::Single(err_response(
@@ -1235,6 +1240,21 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
                     &format!("surface {sid} not found"),
                 ));
             };
+            // 권한: pane 안의 호출자는 자기 좌석만, 대표(master)는 자기 레인의 어느 좌석이든.
+            // pane 밖(GUI·오너 셸)은 통과 — surface.close 게이트와 같은 논증(peer pid 는 위조할 수 없다).
+            let caller_sid = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
+            let caller_is_master = caller_sid
+                .is_some_and(|cs| daemon.roles.lock().unwrap().get("master").copied() == Some(cs));
+            if !EZERagent::title::rename_allowed(caller_sid, sid, caller_is_master) {
+                return Reply::Single(err_response(
+                    &id,
+                    "rename_denied",
+                    &format!(
+                        "surface.rename denied: caller (surface {}) may only rename its own surface, not surface {sid} (master 만 남의 좌석 이름을 바꾼다)",
+                        caller_sid.unwrap_or(0)
+                    ),
+                ));
+            }
             *surface.title.lock().unwrap() = title.clone();
             Reply::Single(ok_response(&id, json!({"surface_id": sid, "title": title})))
         }
@@ -5736,6 +5756,58 @@ mod tests {
             .iter()
             .find(|v| v["surface_id"].as_u64() == Some(sid))
             .expect("surface entry present")
+    }
+
+    #[test]
+    fn surface_rename_sanitizes_and_gates_by_caller() {
+        let daemon = isolated_daemon();
+        let master = make_surface(&daemon, Some("master"));
+        let worker = make_surface(&daemon, Some("worker"));
+        let cso = make_surface(&daemon, Some("cso"));
+        let pid_of = |sid: u64, pid: u32| {
+            daemon.caller_cache.lock().unwrap().insert(pid, (Some(sid), crate::state::now_epoch(), None));
+            pid
+        };
+        let (pm, pw) = (pid_of(master, 4_200_001), pid_of(worker, 4_200_002));
+        let call = |target: u64, title: &str, caller: Option<u32>| {
+            let req = Request {
+                id: json!(1),
+                method: "surface.rename".into(),
+                params: json!({"surface_id": target, "title": title}),
+            };
+            let Reply::Single(resp) = dispatch(&daemon, req, caller) else { panic!("single") };
+            resp
+        };
+        let title_of = |sid: u64| daemon.get_surface(sid).unwrap().title.lock().unwrap().clone();
+
+        // 자기 좌석: 허용. 제어문자는 버리고 바깥 공백은 다듬는다.
+        let r = call(worker, "  빌드\n담당\u{1b}[31m ", Some(pw));
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(title_of(worker), "빌드담당[31m");
+        assert_eq!(r["result"]["title"], json!("빌드담당[31m"));
+        // ★워커가 남의 좌석(대표·cso) 이름을 바꾸려 하면 거부 — 제목은 그대로다.
+        let before = title_of(cso);
+        for target in [master, cso] {
+            let r = call(target, "가로챔", Some(pw));
+            assert_eq!(r["error"]["code"], json!("rename_denied"), "{r}");
+        }
+        assert_eq!(title_of(cso), before);
+        // 대표는 자기 레인의 어느 좌석이든.
+        assert_eq!(call(cso, "감사", Some(pm))["ok"], json!(true));
+        assert_eq!(title_of(cso), "감사");
+        // pane 밖(GUI·오너 셸): 통과.
+        assert_eq!(call(worker, "오너가 붙인 이름", None)["ok"], json!(true));
+        assert_eq!(title_of(worker), "오너가 붙인 이름");
+        // 빈 제목 = 자동 제목으로 복귀(GUI 의 isAutoTitle 계약) — 저장은 빈 문자열.
+        assert_eq!(call(worker, " \n ", Some(pw))["ok"], json!(true));
+        assert_eq!(title_of(worker), "");
+        // 너무 긴 제목은 자르지 않고 거부 — 제목은 그대로다.
+        let long = "가".repeat(EZERagent::title::MAX_TITLE_CHARS + 1);
+        let r = call(worker, &long, Some(pw));
+        assert_eq!(r["error"]["code"], json!("invalid_params"), "{r}");
+        assert_eq!(title_of(worker), "");
+        // 없는 좌석
+        assert_eq!(call(9_999, "x", None)["error"]["code"], json!("not_found"));
     }
 
     #[test]

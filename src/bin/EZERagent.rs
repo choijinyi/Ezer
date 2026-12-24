@@ -71,6 +71,19 @@ enum Command {
         #[arg(required = true)]
         text: Vec<String>,
     },
+    /// 좌석(창)의 제목을 바꾼다. --surface 도 --to 도 없으면 지금 부르는 좌석 자신.
+    /// 빈 제목("")은 자동 제목으로 되돌린다. pane 안에서는 자기 좌석만(master 는 자기 레인의 어느 좌석이든).
+    /// 제목은 저장되지 않는다 — 앱이나 데몬이 다시 뜨면 기동 때의 제목으로 돌아간다.
+    #[command(name = "set-title")]
+    SetTitle {
+        #[arg(long)]
+        surface: Option<String>,
+        /// 역할 이름으로 지정. 같은 역할의 좌석이 여럿이면 --surface 로 하나를 가리킨다
+        #[arg(long)]
+        to: Option<String>,
+        /// 새 제목 ("" = 자동 제목으로 복귀)
+        title: String,
+    },
     /// Inject a named key (Return, Tab, C-c, Up, ...) into a surface's stdin
     SendKey {
         #[arg(long)]
@@ -1576,6 +1589,22 @@ fn run(command: Command) -> i32 {
             )
             .map(|r| println!("{}", r["surface_ref"].as_str().unwrap_or("?")))
         }
+
+        // 정화는 데몬이 한다(같은 규칙 한 벌). 여기서 먼저 한 번 보는 것은 데몬이 없어도
+        // 입력 오류를 바로 알려 주기 위해서다.
+        Command::SetTitle { surface, to, title } => match EZERagent::title::sanitize_title(&title) {
+            Err(e) => Err(e),
+            Ok(clean) => target_surface(&surface, &to).and_then(|sid| {
+                request("surface.rename", json!({"surface_id": sid, "title": clean})).map(|r| {
+                    let shown = r["title"].as_str().unwrap_or("");
+                    if shown.is_empty() {
+                        println!("{} 제목을 자동 제목으로 되돌렸다", surface_ref(sid));
+                    } else {
+                        println!("{} title={shown}", surface_ref(sid));
+                    }
+                })
+            }),
+        },
 
         Command::List => request("surface.list", json!({})).map(|r| {
             for s in r["surfaces"].as_array().cloned().unwrap_or_default() {
