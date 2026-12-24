@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""EZERagent_overseer.py — 감독 점검기(감독관 좌석의 코드 쌍둥이).
+
+무엇을 위한 도구인가:
+  한 레인(본부 또는 부서)의 좌석들이 일하고 있는지를 정해진 주기로 **기록만 보고** 판정한다.
+  보기만 한다 — 지시하지 않고, 고치지 않고, 창을 누르지 않고, 키를 보내지 않는다. 쓰는 곳은
+  자기 원장과 발견 파일뿐이다.
+
+  데몬에는 이미 죽은 좌석 복구·무출력 알림이 있다. 그것들은 '그 순간'의 사건이다. 이 점검기는
+  그 위에 **시간에 걸친 판정과 기록**을 둔다: 몇 회차째 멈춰 있는가, 그 사실을 누가 언제 알았는가,
+  그리고 아무 일도 없었던 회차에도 "봤다"는 줄이 남는가.
+
+회차(round)가 하는 일:
+  1) 레인의 상태 스냅샷(`EZERagent status --json`)과 명부(topology.json)를 읽는다.
+  2) 코드가 정할 수 있는 것을 정한다(아래 판정).
+  3) 임계값을 넘겨 지속된 것은 발견(finding)으로 올리고 증거를 발견 파일에 **전부** 남긴다.
+  4) 원장에 한 줄을 쓴다 — 깨끗한 회차도 쓴다. 본 좌석 수를 숫자로 적는다.
+     ★이 줄이 없으면 "이상 없음"과 "점검을 안 돌림"이 구별되지 않는다.
+
+판정(코드가 정하는 것 — 전부 STOPPED 계열):
+  · dead      좌석의 셸이 끝났거나, 에이전트가 죽은 채 셸만 남았다.
+  · vanished  명부(topology)에 있어야 할 역할인데 살아 있는 좌석이 없다(의도적으로 닫은 역할은
+              묘비에 있으므로 제외).
+  · deaf      전달 대기 중인 메시지가 쌓인 채 빠지지 않는다(운영자가 큐를 멈춘 경우는 제외).
+  dead 와 vanished 는 한 에피소드(down:<역할>)로 묶는다 — 죽은 좌석은 곧 데몬에 회수돼
+  '사라짐'으로 바뀌는데, 이름이 바뀔 때마다 시계를 0 으로 돌리면 영영 임계값을 넘기지 못한다.
+  한 번 본 것으로 올리지 않는다. 처음 본 시각을 기억해 두고 임계값을 넘겨 **지속**될 때 올린다 —
+  데몬의 자동 복구가 먼저 끝나는 일시적 사건으로 알림을 쏟아 내지 않기 위해서다.
+
+좌석에 넘기는 것(코드가 정하지 않는 것):
+  · idle-suspect  "일하는 중"이라고 자기보고했는데 오래 조용한 좌석. 놀고 있는지, 긴 생각 중인지는
+                  기록을 읽어야 알 수 있다 — 코드가 단정하지 않고 감독관 좌석이 읽을 행(row)으로 둔다.
+                  부름을 받아야 움직이는 역할(cso·reviewer-*·overseer*)은 조용한 것이 정상이라 뺀다.
+
+저장: <감독 디렉터리>/ledger.jsonl · state.json · findings/F0001.json
+  감독 디렉터리 = $EZERAGENT_OVERSEER_DIR, 없으면 <팩>/round/overseer (팩은 레인마다 따로라
+  레인별로 자연히 갈린다). 원장은 봉인 사슬이다(EZERagent_ledger.py).
+
+exit: 0 ok · 1 회차 실패(원장에 실패 줄을 남긴다)·없는 발견 · 2 사용법 · 3 원장 무결성 실패
+"""
+import argparse
+import fnmatch
+import json
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import EZERagent_ledger as ledger  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_LEDGER = 0, 1, 2, 3
+
+STOPPED_KINDS = ("dead", "vanished", "deaf")
+
+
+# ───────────────────────── 경로·설정 ─────────────────────────
+
+def pack_dir():
+    return os.environ.get("EZERAGENT_PACK_DIR") or os.path.join(
+        os.path.expanduser("~"), ".EZERagent", "pack"
+    )
+
+
+def ov_dir():
+    return os.environ.get("EZERAGENT_OVERSEER_DIR") or os.path.join(pack_dir(), "round", "overseer")
+
+
+def ledger_path():
+    return os.path.join(ov_dir(), "ledger.jsonl")
+
+
+def state_path():
+    return os.path.join(ov_dir(), "state.json")
+
+
+def load_cfg():
+    p = os.environ.get("EZERAGENT_OVERSEER_THRESHOLDS") or os.path.join(
+        os.path.dirname(HERE), "resources", "overseer_thresholds.json"
+    )
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def load_state():
+    """열린 에피소드. 없거나 읽을 수 없으면 빈 상태 — 읽을 수 없었다는 사실은 호출부가 원장에 적는다."""
+    try:
+        with open(state_path(), encoding="utf-8") as f:
+            st = json.load(f)
+        if isinstance(st, dict) and isinstance(st.get("episodes"), dict):
+            return st, None
+        return {"episodes": {}, "next_finding": 1}, "state.json 모양 위반 — 빈 상태로 시작"
+    except FileNotFoundError:
+        return {"episodes": {}, "next_finding": 1}, None
+    except (OSError, json.JSONDecodeError) as e:
+        return {"episodes": {}, "next_finding": 1}, f"state.json 판독 실패 — 빈 상태로 시작: {e}"
+
+
+def write_atomic(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+# ───────────────────────── 기록 읽기(읽기 전용) ─────────────────────────
+
+def read_status(status_file=None):
+    """레인 상태 스냅샷. (status, source) — 실패하면 예외."""
+    if status_file:
+        with open(status_file, encoding="utf-8") as f:
+            return json.load(f), "file"
+    exe = os.environ.get("EZERAGENT_BIN") or "EZERagent"
+    out = subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=30)
+    if out.returncode != 0:
+        raise RuntimeError(f"status 조회 실패(exit {out.returncode}): {out.stderr.strip()[:300]}")
+    return json.loads(out.stdout), "live"
+
+
+def read_topology(topology_file=None):
+    """명부(있어야 할 역할)와 묘비(의도적으로 닫은 역할). 읽을 수 없으면 (None, 사유) —
+    그때는 vanished 판정을 하지 않는다(추측으로 '사라졌다'고 하지 않는다)."""
+    p = topology_file
+    if not p:
+        sock = os.environ.get("EZERAGENT_SOCKET")
+        if not sock:
+            return None, "EZERAGENT_SOCKET 미설정 — 명부 위치를 알 수 없다"
+        p = os.path.join(os.path.dirname(sock), "topology.json")
+    try:
+        with open(p, encoding="utf-8") as f:
+            t = json.load(f)
+        roles = sorted({e.get("role") for e in t.get("entries", []) if e.get("role")})
+        tomb = sorted(set(t.get("tombstones", [])))
+        return {"roles": roles, "tombstones": tomb}, None
+    except (OSError, json.JSONDecodeError, AttributeError, TypeError) as e:
+        return None, f"명부 판독 실패: {e}"
+
+
+def role_in(role, patterns):
+    return any(fnmatch.fnmatchcase(role or "", p) for p in patterns)
+
+
+# ───────────────────────── 판정(순수 함수) ─────────────────────────
+
+def observe(status, topology, cfg):
+    """지금 이 순간 성립하는 조건들. {key: {kind, seat, evidence}} 와 idle-suspect 행 목록.
+    시간(지속)은 여기서 보지 않는다 — decide 가 본다."""
+    seat_role = cfg.get("seat_role", "overseer")
+    event_driven = cfg.get("event_driven_roles", [])
+    idle_th = cfg["thresholds_secs"]["idle"]
+    conds, rows = {}, []
+    live_roles = set()
+    staff = []
+    for s in status.get("surfaces", []):
+        role = s.get("role")
+        if not role or role_in(role, [seat_role + "*"]):
+            continue  # 역할 없는 pane 은 직원이 아니다 · 감독관 자신은 직원 점검 대상이 아니다
+        staff.append(s)
+        exited = bool(s.get("exited"))
+        agent_dead = bool(s.get("agent")) and s.get("agent_alive") is False
+        if not exited:
+            live_roles.add(role)
+        if exited or agent_dead:
+            conds[f"down:{role}"] = {
+                "kind": "dead",
+                "seat": role,
+                "why": "셸이 끝났다" if exited else "에이전트가 죽고 셸만 남았다",
+                "evidence": s,
+            }
+            continue
+        if (s.get("queue_depth") or 0) > 0 and not s.get("queue_paused") and not status.get("paused"):
+            conds[f"deaf:{role}"] = {
+                "kind": "deaf",
+                "seat": role,
+                "why": f"전달 대기 {s.get('queue_depth')}건이 빠지지 않는다",
+                "evidence": s,
+            }
+        if (
+            s.get("state") == "working"
+            and (s.get("idle_secs") or 0) >= idle_th
+            and not role_in(role, event_driven)
+        ):
+            rows.append(
+                {
+                    "kind": "idle-suspect",
+                    "seat": role,
+                    "why": f"'working' 자기보고 뒤 {s.get('idle_secs')}초 무출력(임계 {idle_th}초)",
+                    "evidence": s,
+                }
+            )
+    if topology is not None:
+        for role in topology["roles"]:
+            if role in topology["tombstones"] or role_in(role, [seat_role + "*"]):
+                continue
+            if role not in live_roles and f"down:{role}" not in conds:
+                conds[f"down:{role}"] = {
+                    "kind": "vanished",
+                    "seat": role,
+                    "why": "명부에 있는 역할인데 살아 있는 좌석이 없다",
+                    "evidence": {"role": role, "topology_roles": topology["roles"],
+                                 "tombstones": topology["tombstones"]},
+                }
+    return conds, rows, staff
+
+
+def decide(conds, state, now, cfg):
+    """지속 판정. (new_findings, closed, state') — state 는 복사해 고친다.
+    new_findings: 이번 회차에 임계값을 처음 넘긴 것(에피소드당 한 번)."""
+    th = cfg["thresholds_secs"]
+    eps = {k: dict(v) for k, v in state.get("episodes", {}).items()}
+    next_f = int(state.get("next_finding", 1))
+    new, closed = [], []
+    for key, c in sorted(conds.items()):
+        ep = eps.get(key)
+        if ep is None:
+            ep = {"kind": c["kind"], "seat": c["seat"], "first_seen": now, "finding": None}
+            eps[key] = ep
+        ep["last_seen"] = now
+        lasted = now - ep["first_seen"]
+        if ep["finding"] is None and lasted >= th[c["kind"]]:
+            fid = f"F{next_f:04d}"
+            next_f += 1
+            ep["finding"] = fid
+            new.append(
+                {
+                    "finding": fid,
+                    "grade": "STOPPED",
+                    "kind": c["kind"],
+                    "seat": c["seat"],
+                    "why": c["why"],
+                    "first_seen": ep["first_seen"],
+                    "lasted_secs": int(lasted),
+                    "threshold_secs": th[c["kind"]],
+                    "evidence": c["evidence"],
+                }
+            )
+    for key in sorted(set(eps) - set(conds)):
+        ep = eps.pop(key)
+        closed.append({"key": key, "finding": ep.get("finding"),
+                       "lasted_secs": int(ep.get("last_seen", now) - ep["first_seen"])})
+    return new, closed, {"episodes": eps, "next_finding": next_f}
+
+
+# ───────────────────────── 회차 ─────────────────────────
+
+def _append_ledger(payload):
+    return ledger.append_sealed(ledger_path(), lambda _e: (payload, {"t": payload["t"], "type": payload["type"]}))
+
+
+def _ledger_ok():
+    ok, info = ledger.verify_full(ledger_path())
+    if not ok:
+        print(json.dumps({"status": "ledger_broken", **info,
+                          "note": "감독 원장이 봉인과 어긋난다 — 그 위에 덧붙이지 않는다."},
+                         ensure_ascii=False, indent=2), file=sys.stderr)
+    return ok
+
+
+def cmd_round(a):
+    now = time.time()
+    if not _ledger_ok():
+        return EXIT_LEDGER
+    notes = []
+    try:
+        cfg = load_cfg()
+        status, source = read_status(a.status_file)
+    except Exception as e:  # 회차가 돌지 못했다는 사실 자체를 원장에 남긴다
+        _append_ledger({"type": "round_failed", "t": now, "t_iso": ledger.now_iso(),
+                        "why": f"{type(e).__name__}: {e}"[:500]})
+        print(f"회차 실패: {e}", file=sys.stderr)
+        return EXIT_FAIL
+    topology, topo_note = read_topology(a.topology_file)
+    if topo_note:
+        notes.append(topo_note)
+    state, state_note = load_state()
+    if state_note:
+        notes.append(state_note)
+
+    conds, rows, staff = observe(status, topology, cfg)
+    new, closed, state2 = decide(conds, state, now, cfg)
+
+    for f in new:  # 증거는 줄이지 않고 발견 파일에 전부 남긴다
+        write_atomic(os.path.join(ov_dir(), "findings", f["finding"] + ".json"),
+                     dict(f, t=now, t_iso=ledger.now_iso()))
+    write_atomic(state_path(), state2)
+
+    by_role = {}
+    for s in staff:
+        by_role[s["role"]] = by_role.get(s["role"], 0) + 1
+    line = {
+        "type": "round",
+        "t": now,
+        "t_iso": ledger.now_iso(),
+        "status_source": source,
+        "seats": len(staff),
+        "seats_by_role": by_role,
+        "roster_checked": topology is not None,
+        "conditions_now": sorted(conds),
+        "new_findings": [{"finding": f["finding"], "grade": f["grade"], "kind": f["kind"],
+                          "seat": f["seat"]} for f in new],
+        "open_episodes": len(state2["episodes"]),
+        "closed": closed,
+        "rows_for_seat": [{"kind": r["kind"], "seat": r["seat"], "why": r["why"]} for r in rows],
+        "clean": not conds and not rows,
+        "notes": notes,
+    }
+    _append_ledger(line)
+    print(json.dumps({k: line[k] for k in ("seats", "new_findings", "open_episodes", "closed",
+                                            "rows_for_seat", "clean", "notes")},
+                     ensure_ascii=False))
+    return EXIT_OK
+
+
+def cmd_ledger(a):
+    if not _ledger_ok():
+        return EXIT_LEDGER
+    rows = [e.get("payload") for e in ledger.read_entries(ledger_path())]
+    if a.tail:
+        rows = rows[-a.tail:]
+    print(json.dumps(rows, ensure_ascii=False, indent=1))
+    return EXIT_OK
+
+
+def cmd_show(a):
+    fid = a.finding
+    if not (len(fid) == 5 and fid[0] == "F" and fid[1:].isdigit()):
+        print("오류: 발견 번호는 F0001 형식이다", file=sys.stderr)
+        return EXIT_USAGE
+    p = os.path.join(ov_dir(), "findings", fid + ".json")
+    try:
+        with open(p, encoding="utf-8") as f:
+            print(f.read())
+        return EXIT_OK
+    except FileNotFoundError:
+        print(f"없음: {fid}", file=sys.stderr)
+        return EXIT_FAIL
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="감독 점검기 — 기록만 보고 좌석의 멈춤을 판정하고 원장에 남긴다")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    c = sub.add_parser("round", help="점검 한 회차(깨끗해도 원장에 한 줄)")
+    c.add_argument("--status-file", help="상태 스냅샷 JSON 파일(생략 시 EZERagent status --json)")
+    c.add_argument("--topology-file", help="명부 파일(생략 시 소켓 옆 topology.json)")
+    c.set_defaults(fn=cmd_round)
+
+    c = sub.add_parser("ledger", help="감독 원장 출력")
+    c.add_argument("--tail", type=int, default=0)
+    c.set_defaults(fn=cmd_ledger)
+
+    c = sub.add_parser("show", help="발견 파일(증거 전부) 출력")
+    c.add_argument("--finding", required=True, help="F0001")
+    c.set_defaults(fn=cmd_show)
+
+    a = p.parse_args(argv)
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

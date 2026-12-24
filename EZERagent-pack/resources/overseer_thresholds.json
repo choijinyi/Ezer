@@ -1,0 +1,14 @@
+{
+  "_doc": "감독 점검기(bin/EZERagent_overseer.py)의 임계값·패턴 — 숫자는 코드가 아니라 이 파일에 둔다. 시간은 초. 점검기는 이 파일을 읽기만 한다. 등급별 전달 경로(NOW/DAILY/LEDGER)는 여기가 아니라 코드에 고정한다 — 무엇을 올릴지를 설정으로 끌 수 있으면 '보고를 줄이는 것'이 곧 '잡은 것을 묻는 것'이 된다.",
+  "tick_secs": 600,
+  "thresholds_secs": {
+    "dead": 600,
+    "vanished": 600,
+    "deaf": 1800,
+    "idle": 1800
+  },
+  "head_role": "master",
+  "seat_role": "overseer",
+  "event_driven_roles": ["cso", "reviewer-*", "overseer*"],
+  "_event_driven_doc": "부름을 받아야 움직이는 좌석 — 오래 조용한 것이 정상이라 '놀기' 판정에서 뺀다. 멈춤(죽음·사라짐·귀먹음) 판정에서는 빼지 않는다."
+}
