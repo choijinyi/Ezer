@@ -29,6 +29,7 @@
 ```bash
 EZERagent boot                                        # 4종 의무 노드 부트(CSO·worker·agy·codex+grok 선택)
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_orchestra.py" check   # 4종 생존 결정론 확인
+EZERagent agent-detect [--json]                       # 어댑터별 "지금 기동 가능한가" — boot 가 건너뛸지 정할 때와 같은 판정(데몬 불필요). 대체 명령으로 넘어갔으면 근거에 밝힌다
 EZERagent launch-agent --role worker --agent claude   # 노드 개별 기동(지침 자동 주입)
 EZERagent send --to master "..."                      # 역할 주소로 push (타이핑만)
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_radio.py" send --from <역할> --text "... @역할"   # 에이전트 라디오 — 작업 안 끊는 비동기 공유(멘션은 훅이 상대 턴에 자동 주입)

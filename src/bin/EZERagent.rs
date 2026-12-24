@@ -84,6 +84,15 @@ enum Command {
         /// 새 제목 ("" = 자동 제목으로 복귀)
         title: String,
     },
+    /// 어댑터 CLI 설치 감지 — agents.json 의 각 어댑터가 지금 기동 가능한가.
+    /// `EZERagent boot` 가 건너뛸지 정할 때 쓰는 것과 같은 판정이다. 데몬 없이 돈다.
+    /// exit 0 = 판정함(미설치가 있어도) · 3 = agents.json 을 읽지 못함.
+    #[command(name = "agent-detect")]
+    AgentDetect {
+        /// 기계 판독 JSON: {"agents":{"<어댑터>":{"installed","bin","reason","hint"}}}
+        #[arg(long)]
+        json: bool,
+    },
     /// Inject a named key (Return, Tab, C-c, Up, ...) into a surface's stdin
     SendKey {
         #[arg(long)]
@@ -2057,6 +2066,7 @@ fn run(command: Command) -> i32 {
         }),
 
         Command::LaunchAgent { role, agent, cwd } => return run_launch_agent(&role, &agent, cwd),
+        Command::AgentDetect { json } => return run_agent_detect(json),
         Command::Boot { cwd } => return run_boot(cwd),
         Command::InstallClis { only, force } => return run_install_clis(only.as_deref(), force),
         Command::TodoPath => return run_todo_path(),
@@ -4359,29 +4369,13 @@ fn run_boot(cwd: Option<String>) -> i32 {
     // 안내만 하고 사용자가 직접 설치해야 했다(설치 직후 pane 0개 → 원인 불명 UX).
     ensure_agent_clis();
     for (role, agent) in PLAN {
-        // load_agent_spec 경유 = cmd_fallbacks 해소가 boot 감지와 실제 기동에서 동일하게 적용된다
-        // (직접 agents.json을 읽으면 감지는 원 cmd, 기동은 폴백 cmd로 갈려 '미설치 skip' 오판).
-        // extract_bin은 env-prefix(`CLAUDE_CONFIG_DIR="…" claude …`)를 건너뛰고 실제 바이너리를 집는다.
-        let bin = load_agent_spec(agent)
-            .ok()
-            .and_then(|s| s["cmd"].as_str().map(|c| extract_bin(c, agent).to_string()))
-            .unwrap_or_else(|| agent.to_string());
-        if !cli_installed(&bin) {
-            // 부트스트랩 무력화 사태(2026-07-09) UX 후속: worker·cso가 claude 미설치(또는 PATH 미발견)로
-            // 조용히 skip되면 사용자는 "pane 0개"의 원인을 모른다 — 설치 힌트를 병기해 자가 진단 가능하게.
-            let hint = match *agent {
-                "claude" => {
-                    if cfg!(windows) {
-                        " (설치: PowerShell에서 `irm https://claude.ai/install.ps1 | iex` 후 에제르 재시작)"
-                    } else {
-                        " (설치: `curl -fsSL https://claude.ai/install.sh | bash` 후 새 탭)"
-                    }
-                }
-                "codex" => " (설치: `npm i -g @openai/codex` — 선택 리뷰어)",
-                "gemini" => " (Antigravity CLI `agy` — 선택 리뷰어)",
-                _ => " (선택 노드 — 미설치면 건너뜀이 정상)",
-            };
-            println!("· {agent}: CLI '{bin}' 미설치 — 건너뜀{hint}");
+        // 판정은 detect_agent 한 곳(agent-detect 명령과 같은 오라클) — 감지와 실제 기동이 같은
+        // cmd_fallbacks 해소를 거친다.
+        // 부트스트랩 무력화 사태(2026-07-09) UX 후속: worker·cso가 claude 미설치(또는 PATH 미발견)로
+        // 조용히 skip되면 사용자는 "pane 0개"의 원인을 모른다 — 설치 힌트를 병기해 자가 진단 가능하게.
+        let d = detect_agent(agent);
+        if !d.installed {
+            println!("· {agent}: CLI '{}' 미설치 — 건너뜀 ({})", d.bin, d.hint);
             continue;
         }
         if live_roles.contains(*role) {
@@ -4404,6 +4398,136 @@ fn run_boot(cwd: Option<String>) -> i32 {
     } else {
         0
     }
+}
+
+/// 어댑터 한 개의 설치 판정 — **부트와 `agent-detect` 가 같이 쓰는 단일 오라클**이다.
+/// 판정이 두 곳에 있으면 "detect 는 있다는데 boot 는 건너뛴다" 같은 어긋남이 생긴다.
+struct AgentDetection {
+    /// 지금 이 어댑터를 기동할 수 있는가(바이너리 실재).
+    installed: bool,
+    /// 실제로 기동에 쓰일 cmd 의 바이너리 토큰 — cmd_fallbacks 해소 뒤, env-prefix 를 건너뛴 값.
+    bin: String,
+    /// 사람용 판정 근거 한 줄.
+    reason: String,
+    /// 미설치일 때의 안내(설치돼 있으면 빈 문자열).
+    hint: String,
+}
+
+/// 미설치 안내 — 어댑터별 설치 방법.
+fn install_hint(agent: &str) -> &'static str {
+    match agent {
+        "claude" => {
+            if cfg!(windows) {
+                "설치: PowerShell에서 `irm https://claude.ai/install.ps1 | iex` 후 에제르 재시작"
+            } else {
+                "설치: `curl -fsSL https://claude.ai/install.sh | bash` 후 새 탭"
+            }
+        }
+        "codex" => "설치: `npm i -g @openai/codex` — 선택 리뷰어",
+        "gemini" => "Antigravity CLI `agy` — 선택 리뷰어",
+        _ => "선택 노드 — 미설치면 건너뜀이 정상",
+    }
+}
+
+fn detect_agent(agent: &str) -> AgentDetection {
+    // load_agent_spec 경유 = cmd_fallbacks 해소가 감지와 실제 기동에서 동일하게 적용된다
+    // (직접 agents.json을 읽으면 감지는 원 cmd, 기동은 폴백 cmd로 갈려 '미설치 skip' 오판).
+    // extract_bin은 env-prefix(`CLAUDE_CONFIG_DIR="…" claude …`)를 건너뛰고 실제 바이너리를 집는다.
+    let bin = load_agent_spec(agent)
+        .ok()
+        .and_then(|s| s["cmd"].as_str().map(|c| extract_bin(c, agent).to_string()))
+        .unwrap_or_else(|| agent.to_string());
+    let mut d = detection_for(agent, bin, cli_installed);
+    // 원 cmd 의 바이너리가 없어 cmd_fallbacks 로 넘어간 경우를 근거에 밝힌다 — "설치됨"이 사실은
+    // 뒷순위 대체 명령(예: 폐기된 구 CLI)을 가리키는 일이 있고, 그건 bin 만 봐서는 알기 어렵다.
+    if let Some(primary) = primary_bin(agent) {
+        if d.installed && primary != d.bin {
+            d.reason.push_str(&format!(" — 원 cmd 의 '{primary}' 가 없어 cmd_fallbacks 의 대체 명령으로 넘어갔다"));
+        }
+    }
+    d
+}
+
+/// agents.json 에 적힌 **원** cmd 의 바이너리 토큰(cmd_fallbacks 해소 전).
+fn primary_bin(agent: &str) -> Option<String> {
+    let s = std::fs::read_to_string(EZERagent::pack::pack_dir().join("agents.json")).ok()?;
+    let v: Value = serde_json::from_str(&s).ok()?;
+    v.get(agent)?.get("cmd")?.as_str().map(|c| extract_bin(c, agent).to_string())
+}
+
+/// 판정 조립(순수 — 설치 여부 판정을 인자로 받는다).
+fn detection_for(agent: &str, bin: String, installed: impl Fn(&str) -> bool) -> AgentDetection {
+    let ok = installed(&bin);
+    let pathy = bin.starts_with('~') || bin.contains('/') || bin.contains('\\');
+    let reason = match (ok, pathy) {
+        (true, true) => format!("'{bin}' 파일이 있다"),
+        (true, false) => format!("'{bin}' 을 PATH(또는 npm 전역 설치 위치)에서 찾았다"),
+        (false, true) => format!("'{bin}' 파일이 없다(cmd·cmd_fallbacks 전부 부재)"),
+        (false, false) => format!("'{bin}' 을 PATH 와 npm 전역 설치 위치에서 찾지 못했다"),
+    };
+    AgentDetection {
+        installed: ok,
+        bin,
+        reason,
+        hint: if ok { String::new() } else { install_hint(agent).to_string() },
+    }
+}
+
+/// agents.json 의 어댑터 이름들(메타 키 `_…` 제외, 이름순).
+fn adapter_names(agents: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = agents
+        .as_object()
+        .map(|o| o.iter().filter(|(k, v)| !k.starts_with('_') && v.is_object()).map(|(k, _)| k.clone()).collect())
+        .unwrap_or_default();
+    keys.sort();
+    keys
+}
+
+/// `EZERagent agent-detect` — 어댑터별 "지금 기동 가능한가". 데몬 없이 돈다.
+/// exit: 0 = 판정함(미설치가 있어도 0 — 판정 결과는 출력에 있다) · 3 = agents.json 을 읽지 못해 판정 불가.
+fn run_agent_detect(as_json: bool) -> i32 {
+    let p = EZERagent::pack::pack_dir().join("agents.json");
+    let agents: Value = match std::fs::read_to_string(&p)
+        .map_err(|e| e.to_string())
+        .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()))
+    {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!(
+                "[agent-detect] 판정 불가 — {} 읽기/파싱 실패({e}). 복구: `EZERagent init-pack`",
+                p.display()
+            );
+            if as_json {
+                println!("{}", json!({"agents": {}, "error": format!("agents.json unreadable: {e}")}));
+            }
+            return 3;
+        }
+    };
+    let names = adapter_names(&agents);
+    let mut out = serde_json::Map::new();
+    for k in &names {
+        let d = detect_agent(k);
+        out.insert(
+            k.clone(),
+            json!({"installed": d.installed, "bin": d.bin, "reason": d.reason, "hint": d.hint}),
+        );
+    }
+    if as_json {
+        println!("{}", json!({"agents": out}));
+    } else {
+        for k in &names {
+            let e = &out[k];
+            let hint = e["hint"].as_str().unwrap_or("");
+            println!(
+                "{:<8} {} {}{}",
+                k,
+                if e["installed"] == json!(true) { "설치됨" } else { "미설치" },
+                e["reason"].as_str().unwrap_or(""),
+                if hint.is_empty() { String::new() } else { format!(" — {hint}") }
+            );
+        }
+    }
+    0
 }
 
 /// agents.json에서 어댑터 스펙 로드
@@ -10125,6 +10249,35 @@ mod tests {
     }
 
     /// 오버라이드 파일 부재 시 오버라이드/안전핵 블록 모두 미등장(회귀 0).
+    #[test]
+    fn agent_detection_reason_and_hint_follow_the_verdict() {
+        // 설치됨: 안내는 비고, 근거는 찾은 방식(경로형/PATH형)을 말한다.
+        let d = detection_for("codex", "~/.npm-global/bin/codex".into(), |_| true);
+        assert!(d.installed && d.hint.is_empty() && d.reason.contains("파일이 있다"), "{}", d.reason);
+        let d = detection_for("claude", "claude".into(), |_| true);
+        assert!(d.installed && d.reason.contains("PATH"), "{}", d.reason);
+        // 미설치: 어댑터별 설치 안내가 붙는다.
+        let d = detection_for("claude", "claude".into(), |_| false);
+        assert!(!d.installed && d.hint.contains("claude.ai/install") && d.reason.contains("찾지 못했다"));
+        let d = detection_for("gemini", "~/.local/bin/agy".into(), |_| false);
+        assert!(!d.installed && d.hint.contains("agy") && d.reason.contains("파일이 없다"), "{}", d.reason);
+        assert!(detection_for("codex", "codex".into(), |_| false).hint.contains("@openai/codex"));
+        assert!(detection_for("whatever", "x".into(), |_| false).hint.contains("선택 노드"));
+        // 판정 함수에는 해소된 bin 이 그대로 넘어간다.
+        let d = detection_for("grok", "grok".into(), |b| b == "grok");
+        assert!(d.installed);
+    }
+
+    #[test]
+    fn adapter_names_skip_meta_keys_and_non_objects() {
+        let agents = json!({
+            "_doc": "x", "_roles": {"master": "m"}, "_tier_nodes": {},
+            "gemini": {"cmd": "agy"}, "claude": {"cmd": "claude"}, "stray": "문자열"
+        });
+        assert_eq!(adapter_names(&agents), vec!["claude".to_string(), "gemini".to_string()]);
+        assert!(adapter_names(&json!([])).is_empty());
+    }
+
     #[test]
     fn overseer_launch_cmd_pins_model_only_for_overseer() {
         let base = "claude --dangerously-skip-permissions";
