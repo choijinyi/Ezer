@@ -2668,6 +2668,38 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
         // ─── T7 E1-4: 툴·스킬·에이전트 호출 이벤트 캡처 (PreToolUse/PostToolUse hook → events) ───
         // EZERagent-hook.sh 래퍼가 hook stdin을 EZERagent usage-event-stdin으로 흘려 이 RPC로 push. E3
         // 스킬·에이전트 TOP·반복실패율(exit_code)의 데이터 소스. 소유 게이트는 usage.register 동형.
+        // 계정 단위 사용 한도 뷰 — 살아 있는 좌석의 관측을 계정별로 묶는다(읽기 전용).
+        "usage.accounts" => {
+            let seats: Vec<crate::usage::SeatUsage> = daemon
+                .surfaces
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|s| !s.exited.load(Ordering::Relaxed))
+                .filter_map(|s| {
+                    let usage = s.observed_usage.lock().unwrap().clone();
+                    // 어댑터: 좌석 메타가 진실, 없으면 관측이 말한 값. 둘 다 없으면 에이전트 좌석이 아니다.
+                    let agent = s
+                        .agent_meta
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|(a, _)| a.clone())
+                        .or_else(|| usage.as_ref().map(|u| u.agent.clone()))?;
+                    Some(crate::usage::SeatUsage {
+                        agent,
+                        config_dir: s.claude_config_dir.lock().unwrap().clone(),
+                        role: s.role.lock().unwrap().clone(),
+                        usage,
+                    })
+                })
+                .collect();
+            Reply::Single(ok_response(
+                &id,
+                json!({"accounts": crate::usage::account_rows(&seats, crate::state::now_epoch())}),
+            ))
+        }
+
         "usage.event" => {
             let Some(sid) = resolve_surface_id(&params) else {
                 return Reply::Single(err_response(&id, "invalid_params", "missing surface_id"));
@@ -5756,6 +5788,43 @@ mod tests {
             .iter()
             .find(|v| v["surface_id"].as_u64() == Some(sid))
             .expect("surface entry present")
+    }
+
+    #[test]
+    fn usage_accounts_groups_live_agent_seats() {
+        let daemon = isolated_daemon();
+        let w = make_surface(&daemon, Some("worker"));
+        let c = make_surface(&daemon, Some("cso"));
+        let shell = make_surface(&daemon, None); // 에이전트가 아닌 pane — 계정 뷰에 나오지 않는다
+        let gone = make_surface(&daemon, Some("worker-2"));
+        let now = crate::state::now_epoch();
+        {
+            let surfaces = daemon.surfaces.lock().unwrap();
+            for sid in [w, c, gone] {
+                *surfaces[&sid].agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
+                *surfaces[&sid].claude_config_dir.lock().unwrap() = Some("/h/.EZERagent/claude-owner".into());
+            }
+            *surfaces[&w].observed_usage.lock().unwrap() = Some(crate::usage::ObservedUsage {
+                agent: "claude".into(),
+                ctx_tokens: None,
+                ctx_window: None,
+                ctx_pct: None,
+                rate: vec![crate::usage::RateWindow { label: "5h".into(), used_pct: 61.0, resets_at: Some(now + 900.0) }],
+                source: "statusline".into(),
+                session_file: String::new(),
+                updated_at: now - 3.0,
+            });
+            surfaces[&gone].exited.store(true, Ordering::Relaxed);
+            let _ = shell;
+        }
+        let req = Request { id: json!(1), method: "usage.accounts".into(), params: json!({}) };
+        let Reply::Single(resp) = dispatch(&daemon, req, None) else { panic!("single") };
+        let rows = resp["result"]["accounts"].as_array().cloned().unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["account"], json!("owner"));
+        assert_eq!(rows[0]["seats"], json!(["cso", "worker"]), "닫힌 좌석·셸 pane 은 빠진다");
+        assert_eq!(rows[0]["rate"][0]["used_pct"], json!(61.0));
+        assert_eq!(rows[0]["max_used_pct"], json!(61.0));
     }
 
     #[test]

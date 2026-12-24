@@ -38,6 +38,7 @@ EZERagent send-key --to master Return                 # 전송 확정 (send 후 
 EZERagent send --queued --to worker "..."             # 대상이 조용할 때 자동 Return 배달 (send-key 불필요·타이핑 가드 안전)
 EZERagent set-title "빌드 담당"                       # 창 제목 바꾸기 — 인자 없이 부르면 자기 좌석(""=자동 제목 복귀). 남의 좌석은 master 만(--to·--surface)
 EZERagent status --json                               # 전 노드 1콜 스냅샷 (주기적 능동 점검·폴링 대체)
+EZERagent usage-accounts [--json]                     # 계정 단위 사용 한도(5h·7d) — 떠 있는 좌석의 관측을 계정별로 묶음. max_used_pct 로 자원 게이트(지난 창은 expired 로 빠진다)
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_report.py"   # 진행% 결정론 산출 (5분 주기 주인님 보고)
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_route.py" --request "<요청>"  # 3단 사고 라우팅 (slow>deliberate>fast)
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_memory.py" add --type <t> --name <slug> --desc "..." --body "..."  # 장기기억 증류 (원자적·색인 동기 — MEMORY.md 손편집 금지)

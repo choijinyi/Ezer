@@ -128,6 +128,14 @@ enum Command {
         #[arg(long)]
         surface: Option<String>,
     },
+    /// 계정 단위 사용 한도 — 지금 떠 있는 좌석의 관측을 계정별로 묶어 보여 준다(이 레인의 데몬 기준).
+    /// 한 계정의 값은 그 계정 좌석들 중 가장 최근 관측이다. 저장하지 않으므로 좌석이 모두 닫힌 계정은 나오지 않는다.
+    #[command(name = "usage-accounts")]
+    UsageAccounts {
+        /// 기계 판독 JSON: {"accounts":[{"agent","account","config_dir","seats","rate","max_used_pct","stale_secs",…}]}
+        #[arg(long)]
+        json: bool,
+    },
     /// T5 Phase 2-A: claude statusline stdin JSON을 읽어 usage.report로 push (EZERagent-statusline.sh 전용 plumbing)
     UsageReportStdin {
         #[arg(long)]
@@ -1714,6 +1722,14 @@ fn run(command: Command) -> i32 {
                 .map(|_| println!("OK"))
             })
         }
+
+        Command::UsageAccounts { json: as_json } => request("usage.accounts", json!({})).map(|r| {
+            if as_json {
+                println!("{}", json!({"accounts": r["accounts"]}));
+            } else {
+                print!("{}", usage_accounts_text(&r["accounts"]));
+            }
+        }),
 
         Command::UsageReportStdin { surface, quiet } => {
             return run_usage_report_stdin(&surface, quiet)
@@ -4398,6 +4414,52 @@ fn run_boot(cwd: Option<String>) -> i32 {
     } else {
         0
     }
+}
+
+/// `usage-accounts` 의 사람용 출력(순수). 계정마다 한 줄.
+fn usage_accounts_text(accounts: &Value) -> String {
+    let rows = accounts.as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        return "관측된 계정이 없다(에이전트 좌석이 없거나 아직 사용량을 보고하지 않았다)\n".to_string();
+    }
+    let mut out = String::new();
+    for a in rows {
+        let name = format!("{}/{}", a["agent"].as_str().unwrap_or("?"), a["account"].as_str().unwrap_or("?"));
+        let windows: Vec<String> = a["rate"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|w| {
+                format!(
+                    "{} {:.0}%{}",
+                    w["label"].as_str().unwrap_or("?"),
+                    w["used_pct"].as_f64().unwrap_or(0.0),
+                    if w["expired"] == json!(true) { "(창 지남)" } else { "" }
+                )
+            })
+            .collect();
+        let seats: Vec<String> = a["seats"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|s| s.as_str().map(String::from))
+            .collect();
+        let age = match a["stale_secs"].as_u64() {
+            Some(s) if s < 120 => format!("{s}초 전"),
+            Some(s) => format!("{}분 전", s / 60),
+            None => "관측 없음".to_string(),
+        };
+        out.push_str(&format!(
+            "{:<20} {:<28} 좌석 {}  ({})\n",
+            name,
+            if windows.is_empty() { "한도 관측 없음".to_string() } else { windows.join(" · ") },
+            seats.join(","),
+            age
+        ));
+    }
+    out
 }
 
 /// 어댑터 한 개의 설치 판정 — **부트와 `agent-detect` 가 같이 쓰는 단일 오라클**이다.
@@ -10249,6 +10311,24 @@ mod tests {
     }
 
     /// 오버라이드 파일 부재 시 오버라이드/안전핵 블록 모두 미등장(회귀 0).
+    #[test]
+    fn usage_accounts_text_one_line_per_account() {
+        assert!(usage_accounts_text(&json!([])).contains("관측된 계정이 없다"));
+        assert!(usage_accounts_text(&Value::Null).contains("관측된 계정이 없다"));
+        let t = usage_accounts_text(&json!([
+            {"agent": "claude", "account": "owner", "seats": ["master", "worker"], "stale_secs": 12,
+             "rate": [{"label": "5h", "used_pct": 55.4, "expired": false}, {"label": "7d", "used_pct": 99.0, "expired": true}]},
+            {"agent": "gemini", "account": "gemini", "seats": ["reviewer-gemini"], "stale_secs": null, "rate": []},
+            {"agent": "codex", "account": "codex", "seats": ["reviewer-codex"], "stale_secs": 600, "rate": [{"label": "5h", "used_pct": 3.0}]},
+        ]));
+        let lines: Vec<&str> = t.lines().collect();
+        assert_eq!(lines.len(), 3, "{t}");
+        assert!(lines[0].starts_with("claude/owner") && lines[0].contains("5h 55%") && lines[0].contains("7d 99%(창 지남)"), "{}", lines[0]);
+        assert!(lines[0].contains("좌석 master,worker") && lines[0].contains("12초 전"), "{}", lines[0]);
+        assert!(lines[1].contains("한도 관측 없음") && lines[1].contains("관측 없음)"), "{}", lines[1]);
+        assert!(lines[2].contains("10분 전"), "{}", lines[2]);
+    }
+
     #[test]
     fn agent_detection_reason_and_hint_follow_the_verdict() {
         // 설치됨: 안내는 비고, 근거는 찾은 방식(경로형/PATH형)을 말한다.
