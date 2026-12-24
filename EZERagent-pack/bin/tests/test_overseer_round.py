@@ -35,6 +35,17 @@ CFG = {
 }
 
 
+def fake_bin(root):
+    """전달을 기록만 하는 가짜 EZERagent. ★이게 없으면 테스트가 PATH 의 진짜 EZERagent 로
+    실제 좌석에 메시지를 보낸다."""
+    p = os.path.join(root, "fake-EZERagent")
+    if not os.path.exists(p):
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("#!" + sys.executable + "\nimport sys\nsys.exit(0)\n")
+        os.chmod(p, 0o755)
+    return p
+
+
 def check(name, cond, detail=""):
     if cond:
         print(f"  ok  {name}")
@@ -69,7 +80,7 @@ def run(root, st, tp=None, extra_env=None):
         with open(tf, "w", encoding="utf-8") as f:
             json.dump(tp, f)
         args += ["--topology-file", tf]
-    env = dict(os.environ, EZERAGENT_OVERSEER_DIR=os.path.join(root, "ov"))
+    env = dict(os.environ, EZERAGENT_OVERSEER_DIR=os.path.join(root, "ov"), EZERAGENT_BIN=fake_bin(root))
     env.pop("EZERAGENT_SOCKET", None)
     env.update(extra_env or {})
     return subprocess.run(args, env=env, capture_output=True, text=True)
@@ -211,7 +222,7 @@ def t6_evidence(root):
 
 def t7_failed_round(root):
     print("[7] 돌지 못한 회차도 원장에 남는다")
-    env = dict(os.environ, EZERAGENT_OVERSEER_DIR=os.path.join(root, "ov"))
+    env = dict(os.environ, EZERAGENT_OVERSEER_DIR=os.path.join(root, "ov"), EZERAGENT_BIN=fake_bin(root))
     r = subprocess.run([sys.executable, TOOL, "round", "--status-file", os.path.join(root, "없는파일.json")],
                        env=env, capture_output=True, text=True)
     check("exit 1", r.returncode == 1, f"rc={r.returncode}")

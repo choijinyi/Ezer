@@ -46,6 +46,15 @@
                        않는다.
   · sha-unjudged       해시 주장이 있으나 파일이 없거나 보고 뒤에 바뀌어 대조할 수 없다.
 
+전달(등급별 경로는 코드에 고정 — 설정으로 끌 수 없다):
+  NOW   STOPPED·FALSE_REPORT — 발견되는 회차에 한 통. 멈춤이 이어지면 지속 시간이 배가 될 때
+        다시 알린다(에피소드당 최대 3통).
+  DAILY SLOPPY 건수 — 날이 바뀐 뒤 첫 회차에 받는 곳마다 한 줄.
+  받는 곳: 직원(worker·reviewer·cso)에 대한 발견 → 이 레인의 대표. 대표에 대한 발견 → 본부 대표
+        (본부 레인이면 오너의 승인 피드). 대표 좌석이 지금 멈춰 있거나 전달에 실패하면 한 단계 위로.
+        ★감시 대상이 자기에 대한 보고를 거를 수 없게 한다.
+  한 회차에 받는 곳마다 한 통으로 묶는다. 점검기가 좌석에 닿는 경로는 이 전달 하나뿐이다.
+
 저장: <감독 디렉터리>/ledger.jsonl · state.json · findings/F0001.json
   감독 디렉터리 = $EZERAGENT_OVERSEER_DIR, 없으면 <팩>/round/overseer (팩은 레인마다 따로라
   레인별로 자연히 갈린다). 원장은 봉인 사슬이다(EZERagent_ledger.py).
@@ -139,15 +148,19 @@ def read_status(status_file=None):
     return json.loads(out.stdout), "live"
 
 
-def read_topology(topology_file=None):
+def read_topology(topology_file=None, status=None):
     """명부(있어야 할 역할)와 묘비(의도적으로 닫은 역할). 읽을 수 없으면 (None, 사유) —
-    그때는 vanished 판정을 하지 않는다(추측으로 '사라졌다'고 하지 않는다)."""
+    그때는 vanished 판정을 하지 않는다(추측으로 '사라졌다'고 하지 않는다).
+    위치는 데몬이 status 로 말해 준 state_dir 을 쓴다(경로 계산식을 여기 한 벌 더 두지 않는다)."""
     p = topology_file
     if not p:
-        sock = os.environ.get("EZERAGENT_SOCKET")
-        if not sock:
-            return None, "EZERAGENT_SOCKET 미설정 — 명부 위치를 알 수 없다"
-        p = os.path.join(os.path.dirname(sock), "topology.json")
+        sd = ((status or {}).get("daemon") or {}).get("state_dir")
+        if not sd:
+            sock = os.environ.get("EZERAGENT_SOCKET")
+            if not sock:
+                return None, "명부 위치를 알 수 없다(status 에 state_dir 없음·EZERAGENT_SOCKET 미설정)"
+            sd = os.path.dirname(sock)
+        p = os.path.join(sd, "topology.json")
     try:
         with open(p, encoding="utf-8") as f:
             t = json.load(f)
@@ -227,11 +240,12 @@ def observe(status, topology, cfg):
 
 def decide(conds, state, now, cfg):
     """지속 판정. (new_findings, closed, state') — state 는 복사해 고친다.
-    new_findings: 이번 회차에 임계값을 처음 넘긴 것(에피소드당 한 번)."""
+    new_findings: 이번 회차에 임계값을 처음 넘긴 것(에피소드당 한 번).
+    state'["_renotify"]: 이미 올린 에피소드 중 다시 알릴 것(호출부가 꺼내 쓰고 지운다)."""
     th = cfg["thresholds_secs"]
     eps = {k: dict(v) for k, v in state.get("episodes", {}).items()}
     next_f = int(state.get("next_finding", 1))
-    new, closed = [], []
+    new, closed, renotify = [], [], []
     for key, c in sorted(conds.items()):
         ep = eps.get(key)
         if ep is None:
@@ -239,10 +253,23 @@ def decide(conds, state, now, cfg):
             eps[key] = ep
         ep["last_seen"] = now
         lasted = now - ep["first_seen"]
+        if ep["finding"] is not None:
+            # 이미 올린 에피소드 — 지속 시간이 지난 통지의 배가 되면 다시 알린다(최대 N통).
+            if (
+                ep.get("notified", 1) < cfg.get("messages_per_episode", 3)
+                and lasted >= cfg.get("repeat_factor", 2) * max(ep.get("notified_lasted", 0), 1)
+            ):
+                ep["notified"] = ep.get("notified", 1) + 1
+                ep["notified_lasted"] = lasted
+                renotify.append({"finding": ep["finding"], "grade": "STOPPED", "kind": c["kind"],
+                                 "seat": c["seat"], "why": c["why"], "lasted_secs": int(lasted),
+                                 "nth": ep["notified"]})
         if ep["finding"] is None and lasted >= th[c["kind"]]:
             fid = f"F{next_f:04d}"
             next_f += 1
             ep["finding"] = fid
+            ep["notified"] = 1
+            ep["notified_lasted"] = lasted
             new.append(
                 {
                     "finding": fid,
@@ -262,6 +289,7 @@ def decide(conds, state, now, cfg):
                        "lasted_secs": int(ep.get("last_seen", now) - ep["first_seen"])})
     out = dict(state)
     out.update({"episodes": eps, "next_finding": next_f})
+    out["_renotify"] = renotify
     return new, closed, out
 
 
@@ -592,6 +620,133 @@ def scan_transcripts(staff, state, cfg, notes):
     return findings, rows, sloppy, cursors, stats
 
 
+# ───────────────────────── 전달 경로 ─────────────────────────
+# 등급별 전달은 **코드에 고정**한다(설정 파일에 두지 않는다). 무엇을 올릴지를 설정으로 끌 수 있으면
+# '보고를 줄이는 것'이 곧 '잡은 것을 묻는 것'이 된다.
+#   NOW    : STOPPED · FALSE_REPORT (그리고 좌석이 매긴 IDLE) — 발견되는 회차에 한 통.
+#   DAILY  : SLOPPY 건수 — 하루가 지나면 받는 이마다 한 줄.
+#   LEDGER : 깨끗한 회차 · 닫힘 — 원장에만.
+NOW_GRADES = ("STOPPED", "FALSE_REPORT", "IDLE")
+DAILY_GRADES = ("SLOPPY",)
+_SOCKET_ENVS = ("EZERAGENT_SOCKET", "AITERM_SOCKET")
+
+
+def lane_of(status):
+    """(부서 레인인가, 표시 이름). 데몬이 status 로 말해 준 값을 쓴다."""
+    d = (status or {}).get("daemon") or {}
+    is_dept = bool(d.get("is_dept_lane"))
+    label = "본부"
+    if is_dept:
+        base = os.path.basename(str(d.get("state_dir", "")).rstrip("/\\"))
+        label = base[len("EZERagent-dept-"):] if base.startswith("EZERagent-dept-") else (base or "부서")
+    return is_dept, label
+
+
+def receiver_of(seat, head_role, is_dept):
+    """발견을 받을 곳. ★감시 대상이 자기에 대한 보고를 거르면 안 된다 — 부서장에 대한 발견은
+    부서장이 아니라 본부로, 본부 대표에 대한 발견은 오너로 간다."""
+    if seat == head_role:
+        return "office" if is_dept else "owner"
+    return "head"
+
+
+def one_level_up(dest, is_dept):
+    """받는 곳이 들을 수 없을 때 한 단계 위. head → (부서면 본부 · 본부면 오너) → 오너."""
+    if dest == "head":
+        return "office" if is_dept else "owner"
+    return "owner"
+
+
+def plan_messages(items, head_down, head_role, is_dept, label):
+    """NOW 항목들을 받는 곳별 한 통으로 묶는다. {dest: {"text", "findings", "rerouted"}}.
+    부서장 좌석이 지금 멈춰 있으면 부서장 앞 항목은 한 단계 위로 올린다(죽은 좌석에 보내지 않는다)."""
+    by_dest = {}
+    for it in items:
+        dest = receiver_of(it["seat"], head_role, is_dept)
+        rerouted = False
+        if dest == "head" and head_down:
+            dest, rerouted = one_level_up(dest, is_dept), True
+        by_dest.setdefault(dest, []).append((it, rerouted))
+    out = {}
+    for dest, pairs in by_dest.items():
+        parts = []
+        for it, rerouted in pairs:
+            mins = max(1, int(it.get("lasted_secs", 0) // 60)) if it.get("lasted_secs") else None
+            tail = f" (지속 {mins}분)" if mins else ""
+            nth = f" [{it['nth']}번째 알림]" if it.get("nth") else ""
+            why = " ".join(str(it["why"]).split())
+            parts.append(f"{it['finding']} {it['grade']} {it['seat']}: {why}{tail}{nth}")
+        note = " (부서장 좌석이 멈춰 한 단계 위로 올림)" if any(r for _, r in pairs) else ""
+        text = (f"[감독 {label}] " + " ┃ ".join(parts) + note
+                + " — 증거: EZERagent_overseer.py show --finding <번호>")
+        out[dest] = {"text": text, "findings": [it["finding"] for it, _ in pairs],
+                     "rerouted": any(r for _, r in pairs)}
+    return out
+
+
+def deliver(dest, text, head_role, is_dept):
+    """한 통을 보낸다. (성공 여부, 오류). 점검기가 좌석에 닿는 **유일한** 경로다.
+    head = 이 레인의 대표에게 큐 전달 · office = 본부(기본 데몬) 대표에게 큐 전달 ·
+    owner = 본부 승인 피드에 알림 카드.
+    부서 레인에서 본부로 올릴 때만 소켓 지정을 걷어 낸다(기본 데몬 = 본부). 본부 레인에서는
+    지금 물려 있는 데몬이 곧 본부이므로 그대로 둔다 — 걷어 내면 본부가 기본 위치가 아닌 설치에서
+    엉뚱한 데몬에 카드가 올라간다."""
+    exe = os.environ.get("EZERAGENT_BIN") or "EZERagent"
+    env = dict(os.environ)
+    if is_dept and dest in ("office", "owner"):
+        for k in _SOCKET_ENVS:
+            env.pop(k, None)
+    if dest == "owner":
+        argv = [exe, "feed", "push", "--kind", "overseer", "--title", text[:120], "--body", text]
+    else:
+        argv = [exe, "send", "--queued", "--to", head_role, text]
+    try:
+        r = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"{type(e).__name__}: {e}"[:300]
+    if r.returncode != 0:
+        return False, (r.stderr.strip() or r.stdout.strip() or f"exit {r.returncode}")[:300]
+    return True, None
+
+
+def send_planned(plan, cls, head_role, is_dept):
+    """계획된 통들을 보낸다. 보내지 못하면 한 단계 위로 한 번 더 시도한다. 결과 목록을 돌려준다."""
+    results = []
+    for dest in sorted(plan):
+        m = plan[dest]
+        ok, err = deliver(dest, m["text"], head_role, is_dept)
+        rec = {"class": cls, "dest": dest, "findings": m["findings"], "delivered": ok,
+               "rerouted": m["rerouted"]}
+        if not ok:
+            rec["error"] = err
+            up = one_level_up(dest, is_dept)
+            if up != dest:
+                ok2, err2 = deliver(up, m["text"] + f" (원래 받는 곳 {dest} 전달 실패)", head_role, is_dept)
+                rec["fallback"] = {"dest": up, "delivered": ok2, **({"error": err2} if not ok2 else {})}
+        results.append(rec)
+    return results
+
+
+def daily_digests(state, today, head_role, is_dept, label):
+    """지난 날짜의 SLOPPY 누계를 받는 곳별 한 줄로. (plan, state의 daily 에서 지난 날짜 제거)."""
+    daily = state.get("daily", {})
+    plan = {}
+    for date in sorted(d for d in daily if d < today):
+        for dest, seats in daily[date].items():
+            total = sum(seats.values())
+            detail = ", ".join(f"{seat} {n}건" for seat, n in sorted(seats.items()))
+            line = f"{date} 검증 출력 지우기 {total}건({detail})"
+            plan.setdefault(dest, []).append(line)
+    for date in [d for d in daily if d < today]:
+        del daily[date]
+    out = {}
+    for dest, lines in plan.items():
+        out[dest] = {"text": f"[감독 {label}] 일일 집계 — " + " ┃ ".join(lines)
+                     + " — 원장: EZERagent_overseer.py ledger",
+                     "findings": [], "rerouted": False}
+    return out
+
+
 # ───────────────────────── 회차 ─────────────────────────
 
 def _append_ledger(payload):
@@ -620,7 +775,7 @@ def cmd_round(a):
                         "why": f"{type(e).__name__}: {e}"[:500]})
         print(f"회차 실패: {e}", file=sys.stderr)
         return EXIT_FAIL
-    topology, topo_note = read_topology(a.topology_file)
+    topology, topo_note = read_topology(a.topology_file, status)
     if topo_note:
         notes.append(topo_note)
     state, state_note = load_state()
@@ -648,6 +803,24 @@ def cmd_round(a):
     for f in new:  # 증거는 줄이지 않고 발견 파일에 전부 남긴다
         write_atomic(os.path.join(ov_dir(), "findings", f["finding"] + ".json"),
                      dict(f, t=now, t_iso=ledger.now_iso()))
+
+    # 전달 — 등급별 경로는 코드에 고정돼 있다.
+    head_role = cfg.get("head_role", "master")
+    is_dept, label = lane_of(status)
+    renotify = state2.pop("_renotify", [])
+    now_items = [f for f in new if f["grade"] in NOW_GRADES] + renotify
+    head_down = f"down:{head_role}" in conds
+    messages = send_planned(plan_messages(now_items, head_down, head_role, is_dept, label),
+                            "NOW", head_role, is_dept)
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    daily = state2.setdefault("daily", {})
+    for f in new:
+        if f["grade"] in DAILY_GRADES:
+            dest = receiver_of(f["seat"], head_role, is_dept)
+            bucket = daily.setdefault(today, {}).setdefault(dest, {})
+            bucket[f["seat"]] = bucket.get(f["seat"], 0) + int(f.get("count", 1))
+    messages += send_planned(daily_digests(state2, today, head_role, is_dept, label),
+                             "DAILY", head_role, is_dept)
     write_atomic(state_path(), state2)
 
     by_role = {}
@@ -671,13 +844,15 @@ def cmd_round(a):
         "commands_seen": tstats["commands_seen"],
         "reports_seen": tstats["reports_seen"],
         "newly_watched_seats": tstats["new_seats"],
+        "lane": label,
+        "messages": messages,
         "clean": not conds and not rows and not t_find and not sloppy,
         "notes": notes,
     }
     _append_ledger(line)
-    print(json.dumps({k: line[k] for k in ("seats", "new_findings", "open_episodes", "closed",
+    print(json.dumps({k: line[k] for k in ("lane", "seats", "new_findings", "open_episodes", "closed",
                                             "rows_for_seat", "transcripts_read", "commands_seen",
-                                            "reports_seen", "clean", "notes")},
+                                            "reports_seen", "messages", "clean", "notes")},
                      ensure_ascii=False))
     return EXIT_OK
 

@@ -2832,7 +2832,12 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
                                "embedded_pack_hash": EZERagent::pack::embedded_pack_hash(),
                                "protocol_version": EZERagent::pack::PHOENIX_PROTOCOL_VERSION,
                                // (W4) 데몬 전체 파서 패닉 격리 누적 — health 신호.
-                               "parser_panics": daemon.parser_panics_total.load(Ordering::Relaxed)},
+                               "parser_panics": daemon.parser_panics_total.load(Ordering::Relaxed),
+                               // 이 데몬의 상태 디렉터리와 레인 종류 — 감독 점검기가 명부(topology.json)를
+                               // 찾고 "본부냐 부서냐"를 가리는 데 쓴다. 경로 계산식(OS별·부서 슬러그)을
+                               // 파이썬에 한 벌 더 두지 않으려고 데몬이 자기 값을 말해 준다.
+                               "state_dir": crate::state::state_dir(&daemon.socket_path).to_string_lossy(),
+                               "is_dept_lane": EZERagent::is_dept_socket(&daemon.socket_path)},
                     "surfaces": list,
                     "feed": {"pending": pending, "oldest_pending_age_secs": oldest_age},
                     "health_recent": health_recent,
@@ -5717,6 +5722,38 @@ mod tests {
             .iter()
             .find(|v| v["surface_id"].as_u64() == Some(sid))
             .expect("surface entry present")
+    }
+
+    #[test]
+    fn org_status_reports_lane_identity() {
+        // 감독 점검기가 "여기가 부서인가 본부인가"를 소켓 경로를 다시 해석하지 않고 데몬에게 묻는다 —
+        // 받는 곳(부서 대표 건 → 본부 · 본부 대표 건 → 오너)이 이 한 값에 달려 있다.
+        let call = |daemon: &Arc<Daemon>| {
+            let req = Request { id: json!(1), method: "org.status".into(), params: json!({}) };
+            let Reply::Single(resp) = dispatch(daemon, req, None) else {
+                panic!("expected single reply");
+            };
+            resp["result"]["daemon"].clone()
+        };
+        let base = isolated_daemon();
+        let d = call(&base);
+        assert_eq!(d["is_dept_lane"], json!(false), "{d}");
+        assert_eq!(
+            d["state_dir"].as_str().map(std::path::PathBuf::from),
+            Some(crate::state::state_dir(&base.socket_path)),
+            "{d}"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "EZERagent-dept-lanetest-{}-{}",
+            std::process::id(),
+            crate::state::now_epoch() as u64
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let dept = Daemon::new(dir.join("EZERagent.sock"));
+        let d = call(&dept);
+        assert_eq!(d["is_dept_lane"], json!(true), "{d}");
+        assert!(d["state_dir"].as_str().unwrap().contains("EZERagent-dept-lanetest-"), "{d}");
     }
 
     #[test]

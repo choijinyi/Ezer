@@ -29,6 +29,17 @@ FAILED = []
 CFG = json.load(open(os.path.join(os.path.dirname(BIN), "resources", "overseer_thresholds.json"), encoding="utf-8"))
 
 
+def fake_bin(root):
+    """전달을 기록만 하는 가짜 EZERagent. ★이게 없으면 테스트가 PATH 의 진짜 EZERagent 로
+    실제 좌석에 메시지를 보낸다."""
+    p = os.path.join(root, "fake-EZERagent")
+    if not os.path.exists(p):
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("#!" + sys.executable + "\nimport sys\nsys.exit(0)\n")
+        os.chmod(p, 0o755)
+    return p
+
+
 def check(name, cond, detail=""):
     if cond:
         print(f"  ok  {name}")
@@ -178,7 +189,7 @@ def seat(role, session_file, cwd):
 def run_round(root, status):
     sf = os.path.join(root, "status.json")
     json.dump(status, open(sf, "w", encoding="utf-8"))
-    env = dict(os.environ, EZERAGENT_OVERSEER_DIR=os.path.join(root, "ov"))
+    env = dict(os.environ, EZERAGENT_OVERSEER_DIR=os.path.join(root, "ov"), EZERAGENT_BIN=fake_bin(root))
     env.pop("EZERAGENT_SOCKET", None)
     r = subprocess.run([sys.executable, TOOL, "round", "--status-file", sf], env=env, capture_output=True, text=True)
     return r, (json.loads(r.stdout) if r.returncode == 0 else None)
