@@ -1323,6 +1323,105 @@ pub fn spawn_agy_collector(daemon: Arc<Daemon>) {
     });
 }
 
+// ─── 계정 단위 사용 한도 뷰 (usage.accounts) ──────────────────────────────────────────
+// 사용 한도(5시간·주간 창)는 **계정**의 것인데 데몬이 가진 관측은 **좌석**별이다. 같은 계정으로 뜬
+// 좌석이 여럿이면 가장 최근 관측이 그 계정의 지금 값이다. 이 뷰는 그 묶음을 한 번에 준다 —
+// "어느 계정이 한도에 가까운가"를 좌석 목록에서 손으로 추리지 않게.
+// 한계(정직): 지금 떠 있는 좌석이 보고한 것만 안다(저장하지 않는다). 좌석이 모두 닫힌 계정은 보이지
+// 않고, 레인(본부·부서)마다 데몬이 따로라 뷰도 레인별이다.
+
+/// 계정 뷰의 입력 한 줄 — 좌석 하나.
+pub struct SeatUsage {
+    pub agent: String,
+    /// claude 좌석의 계정 디렉터리(CLAUDE_CONFIG_DIR). 다른 어댑터는 쓰지 않는다.
+    pub config_dir: Option<String>,
+    pub role: Option<String>,
+    pub usage: Option<ObservedUsage>,
+}
+
+/// 계정 디렉터리 → 사람이 읽을 이름. `…/claude` = default, `…/claude-<이름>` = <이름>, 그 밖은 마지막 마디.
+pub fn account_label(config_dir: &str) -> String {
+    let base = config_dir
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("");
+    match base {
+        "" => "default".to_string(),
+        "claude" | ".claude" => "default".to_string(),
+        b => b.strip_prefix("claude-").or_else(|| b.strip_prefix(".claude-")).unwrap_or(b).to_string(),
+    }
+}
+
+/// 좌석 관측을 계정별로 묶는다(순수). 계정 열쇠: claude = 계정 디렉터리, 그 밖 = 어댑터 이름.
+/// 한 계정의 한도 값은 **한도 관측이 있는 좌석 중 가장 최근 것**이다. 창의 재설정 시각이 이미 지났으면
+/// `expired: true` — 지난 창의 99%를 지금 값으로 읽고 자원 게이트가 막히면 안 된다.
+pub fn account_rows(seats: &[SeatUsage], now: f64) -> Vec<Value> {
+    struct Acc<'a> {
+        agent: &'a str,
+        config_dir: Option<&'a str>,
+        roles: Vec<String>,
+        best: Option<&'a ObservedUsage>,
+    }
+    let mut accs: std::collections::BTreeMap<(String, String), Acc> = Default::default();
+    for s in seats {
+        let (key, dir) = if s.agent == "claude" {
+            let d = s.config_dir.as_deref().unwrap_or("");
+            (d.to_string(), Some(d).filter(|d| !d.is_empty()))
+        } else {
+            (String::new(), None)
+        };
+        let a = accs.entry((s.agent.clone(), key)).or_insert(Acc {
+            agent: &s.agent,
+            config_dir: dir,
+            roles: Vec::new(),
+            best: None,
+        });
+        a.roles.push(s.role.clone().unwrap_or_else(|| "(pane)".into()));
+        if let Some(u) = s.usage.as_ref().filter(|u| !u.rate.is_empty()) {
+            if a.best.is_none_or(|b| u.updated_at > b.updated_at) {
+                a.best = Some(u);
+            }
+        }
+    }
+    accs.into_values()
+        .map(|mut a| {
+            a.roles.sort();
+            let rate: Vec<Value> = a
+                .best
+                .map(|u| {
+                    u.rate
+                        .iter()
+                        .map(|w| {
+                            json!({"label": w.label, "used_pct": w.used_pct, "resets_at": w.resets_at,
+                                   "expired": w.resets_at.is_some_and(|t| t <= now)})
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let max_live = a.best.and_then(|u| {
+                u.rate
+                    .iter()
+                    .filter(|w| !w.resets_at.is_some_and(|t| t <= now))
+                    .map(|w| w.used_pct)
+                    .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |x| x.max(v))))
+            });
+            json!({
+                "agent": a.agent,
+                "account": a.config_dir.map(account_label).unwrap_or_else(|| a.agent.to_string()),
+                "config_dir": a.config_dir,
+                "seats": a.roles,
+                "rate": rate,
+                // 지나지 않은 창 중 가장 높은 사용률 — 자원 게이트가 한 숫자로 보려면 이것. 관측이 없으면 null.
+                "max_used_pct": max_live,
+                "updated_at": a.best.map(|u| u.updated_at),
+                "stale_secs": a.best.map(|u| (now - u.updated_at).max(0.0) as u64),
+                "source": a.best.map(|u| u.source.clone()),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1715,5 +1814,87 @@ mod tests {
         assert_eq!(c.sessions.len(), 1, "세션도 리셋");
         assert!((c.today_cost_usd - 0.2).abs() < 1e-9, "비용도 리셋");
         assert_eq!(c.model_tokens.len(), 1, "모델믹스도 리셋");
+    }
+
+    fn seat(agent: &str, dir: Option<&str>, role: &str, rate: &[(&str, f64, Option<f64>)], at: f64) -> SeatUsage {
+        SeatUsage {
+            agent: agent.into(),
+            config_dir: dir.map(String::from),
+            role: Some(role.into()),
+            usage: Some(ObservedUsage {
+                agent: agent.into(),
+                ctx_tokens: None,
+                ctx_window: None,
+                ctx_pct: None,
+                rate: rate
+                    .iter()
+                    .map(|(l, p, r)| RateWindow { label: l.to_string(), used_pct: *p, resets_at: *r })
+                    .collect(),
+                source: "statusline".into(),
+                session_file: String::new(),
+                updated_at: at,
+            }),
+        }
+    }
+
+    #[test]
+    fn account_label_from_config_dir() {
+        assert_eq!(account_label("/home/u/.EZERagent/claude"), "default");
+        assert_eq!(account_label("/home/u/.EZERagent/claude-owner"), "owner");
+        assert_eq!(account_label("/home/u/.EZERagent/claude-team2/"), "team2");
+        assert_eq!(account_label("C:\\Users\\u\\.EZERagent\\claude-win"), "win");
+        assert_eq!(account_label("/home/u/.claude"), "default");
+        assert_eq!(account_label("/opt/cfg/custom"), "custom");
+        assert_eq!(account_label(""), "default");
+    }
+
+    #[test]
+    fn account_rows_group_by_account_and_take_newest_rate() {
+        let now = 1_000_000.0;
+        let a = "/h/.EZERagent/claude";
+        let b = "/h/.EZERagent/claude-owner";
+        let seats = vec![
+            seat("claude", Some(a), "master", &[("5h", 40.0, Some(now + 600.0))], now - 300.0),
+            // ★같은 계정의 더 최근 관측이 그 계정의 지금 값이다
+            seat("claude", Some(a), "worker", &[("5h", 55.0, Some(now + 600.0)), ("7d", 80.0, Some(now + 9e4))], now - 20.0),
+            // 한도 관측이 없는 좌석은 좌석 목록에만 들어간다(빈 값이 최근 값을 덮지 않는다)
+            seat("claude", Some(a), "cso", &[], now - 1.0),
+            seat("claude", Some(b), "worker-2", &[("5h", 99.0, Some(now - 5.0))], now - 4000.0),
+            seat("codex", Some(a), "reviewer-codex", &[("5h", 10.0, None)], now - 50.0),
+            SeatUsage { agent: "gemini".into(), config_dir: Some(a.into()), role: Some("reviewer-gemini".into()), usage: None },
+        ];
+        let rows = account_rows(&seats, now);
+        let get = |agent: &str, account: &str| {
+            rows.iter().find(|r| r["agent"] == agent && r["account"] == account).cloned().unwrap_or_else(|| panic!("{agent}/{account} 없음: {rows:?}"))
+        };
+        assert_eq!(rows.len(), 4, "{rows:?}");
+
+        let d = get("claude", "default");
+        assert_eq!(d["seats"], json!(["cso", "master", "worker"]));
+        assert_eq!(d["rate"][0]["used_pct"], json!(55.0));
+        assert_eq!(d["rate"].as_array().unwrap().len(), 2);
+        assert_eq!(d["max_used_pct"], json!(80.0));
+        assert_eq!(d["stale_secs"], json!(20));
+        assert_eq!(d["config_dir"], json!(a));
+
+        // ★재설정 시각이 지난 창은 expired — 지난 창의 99%가 '지금 한도'로 읽히지 않는다
+        let o = get("claude", "owner");
+        assert_eq!(o["rate"][0]["expired"], json!(true));
+        assert_eq!(o["max_used_pct"], Value::Null);
+        assert_eq!(o["stale_secs"], json!(4000));
+
+        // claude 가 아닌 어댑터는 계정 디렉터리로 나누지 않는다
+        let c = get("codex", "codex");
+        assert_eq!(c["config_dir"], Value::Null);
+        assert_eq!(c["rate"][0]["expired"], json!(false)); // 재설정 시각을 모르면 지났다고 하지 않는다
+        assert_eq!(c["max_used_pct"], json!(10.0));
+
+        // 관측이 전혀 없는 계정도 줄은 있다 — '좌석은 있는데 한도를 모른다'가 보인다
+        let g = get("gemini", "gemini");
+        assert_eq!(g["rate"], json!([]));
+        assert_eq!(g["updated_at"], Value::Null);
+        assert_eq!(g["seats"], json!(["reviewer-gemini"]));
+
+        assert!(account_rows(&[], now).is_empty());
     }
 }
