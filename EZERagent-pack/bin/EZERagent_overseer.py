@@ -27,10 +27,24 @@
   한 번 본 것으로 올리지 않는다. 처음 본 시각을 기억해 두고 임계값을 넘겨 **지속**될 때 올린다 —
   데몬의 자동 복구가 먼저 끝나는 일시적 사건으로 알림을 쏟아 내지 않기 위해서다.
 
+세션 기록 판정(좌석의 대화 기록에서 Bash 명령을 읽는다 — Claude 세션 기록만):
+  · sha-mismatch   (FALSE_REPORT · 코드가 정한다) 좌석이 보낸 보고에 "<경로> … sha256:<해시>" 가
+                   있는데 그 파일의 실제 해시가 다르고, 파일이 보고 뒤로 바뀌지 않았다.
+                   보고 뒤에 파일이 바뀌었으면 판단하지 않는다(그때는 좌석용 행).
+  · erased-verify  (SLOPPY · 코드가 센다) 검증 명령(테스트·빌드·린트)을 **실행하면서** 그 출력을
+                   버리거나(`>/dev/null`) 실패를 삼켰다(`|| true`). 명령의 구조로 판정한다 —
+                   검증 명령 이름이 인자·문자열·here-doc 안에 있을 뿐이면 세지 않는다. 일반
+                   명령의 `2>/dev/null` 도 세지 않는다. 오탐이 섞인 숫자는 아무도 보지 않는다.
+  새로 본 좌석은 **지금부터** 본다(지난 기록을 소급해 뒤지지 않는다). 읽은 자리는 기억해 두어
+  같은 줄을 두 번 판정하지 않는다.
+
 좌석에 넘기는 것(코드가 정하지 않는 것):
   · idle-suspect  "일하는 중"이라고 자기보고했는데 오래 조용한 좌석. 놀고 있는지, 긴 생각 중인지는
                   기록을 읽어야 알 수 있다 — 코드가 단정하지 않고 감독관 좌석이 읽을 행(row)으로 둔다.
                   부름을 받아야 움직이는 역할(cso·reviewer-*·overseer*)은 조용한 것이 정상이라 뺀다.
+  · claim-path-absent  보고에 적은 경로가 없다. 지웠다는 보고일 수도 있어 코드가 거짓이라 단정하지
+                       않는다.
+  · sha-unjudged       해시 주장이 있으나 파일이 없거나 보고 뒤에 바뀌어 대조할 수 없다.
 
 저장: <감독 디렉터리>/ledger.jsonl · state.json · findings/F0001.json
   감독 디렉터리 = $EZERAGENT_OVERSEER_DIR, 없으면 <팩>/round/overseer (팩은 레인마다 따로라
@@ -39,9 +53,13 @@
 exit: 0 ok · 1 회차 실패(원장에 실패 줄을 남긴다)·없는 발견 · 2 사용법 · 3 원장 무결성 실패
 """
 import argparse
+import datetime
 import fnmatch
+import hashlib
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 import time
@@ -242,7 +260,336 @@ def decide(conds, state, now, cfg):
         ep = eps.pop(key)
         closed.append({"key": key, "finding": ep.get("finding"),
                        "lasted_secs": int(ep.get("last_seen", now) - ep["first_seen"])})
-    return new, closed, {"episodes": eps, "next_finding": next_f}
+    out = dict(state)
+    out.update({"episodes": eps, "next_finding": next_f})
+    return new, closed, out
+
+
+# ───────────────────────── 세션 기록 판정 ─────────────────────────
+
+_SHA_RE = re.compile(r"\bsha(?:-?256)?(?:-16)?\s*[:=]?\s*([0-9a-f]{16,64})(?![0-9a-f])", re.I)
+_PATH_TRIM = "`'\"“”‘’()[]<>,;:"
+_SEND_OPTS_WITH_VALUE = {"--to", "--surface", "--socket", "--from"}
+
+
+def _epoch(ts):
+    """세션 기록의 ISO 시각 → epoch. 읽을 수 없으면 None."""
+    if not isinstance(ts, str):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def read_transcript_since(path, offset):
+    """offset 뒤의 **완결된 줄**만 읽어 Bash 명령 목록과 새 offset 을 돌려준다.
+    쓰는 중인 마지막 줄(개행 없음)은 다음 회차로 미룬다 — 반쯤 쓰인 줄을 깨진 줄로 세지 않는다."""
+    with open(path, "rb") as f:
+        f.seek(offset)
+        data = f.read()
+    end = data.rfind(b"\n")
+    if end < 0:
+        return [], offset, 0
+    chunk = data[: end + 1]
+    cmds, bad = [], 0
+    for raw in chunk.splitlines():
+        if not raw.strip():
+            continue
+        try:
+            v = json.loads(raw.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            bad += 1
+            continue
+        if not isinstance(v, dict) or v.get("type") != "assistant" or v.get("isSidechain") is True:
+            continue
+        content = (v.get("message") or {}).get("content")
+        if not isinstance(content, list):
+            continue
+        for c in content:
+            if isinstance(c, dict) and c.get("type") == "tool_use" and c.get("name") == "Bash":
+                cmd = (c.get("input") or {}).get("command")
+                if isinstance(cmd, str) and cmd.strip():
+                    cmds.append({"ts": _epoch(v.get("timestamp")), "command": cmd})
+    return cmds, offset + len(chunk), bad
+
+
+def shell_tokens(cmd):
+    """셸 명령을 토큰으로 나눈다(연산자는 따로 떨어진다). 나눌 수 없으면 None."""
+    try:
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        return list(lex)
+    except ValueError:
+        return None
+
+
+def extract_sends(cmd):
+    """명령 안의 `EZERagent send … "<글>"` 들에서 (받는 곳, 글) 을 뽑는다."""
+    toks = shell_tokens(cmd)
+    if toks is None:
+        return []
+    out, i = [], 0
+    while i < len(toks) - 1:
+        base = os.path.basename(toks[i])
+        if base in ("EZERagent", "EZERagent.exe") and toks[i + 1] == "send":
+            to, text, j = None, None, i + 2
+            while j < len(toks) and toks[j] not in (";", "&&", "||", "|", "&"):
+                t = toks[j]
+                if t in _SEND_OPTS_WITH_VALUE and j + 1 < len(toks):
+                    if t == "--to":
+                        to = toks[j + 1]
+                    j += 2
+                    continue
+                if t.startswith("--"):
+                    j += 1
+                    continue
+                if text is None:
+                    text = t
+                j += 1
+            if text:
+                out.append({"to": to, "text": text})
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def path_tokens(line):
+    """한 줄에서 경로처럼 생긴 토큰(구분자나 확장점이 있다). 해시 토큰·URL 은 뺀다."""
+    out = []
+    for tok in line.split():
+        t = tok.strip(_PATH_TRIM).rstrip(".")
+        if not t or "://" in t or _SHA_RE.fullmatch(t) or re.fullmatch(r"[0-9a-f]{16,64}", t, re.I):
+            continue
+        if t.lower().startswith(("sha256", "sha-256", "sha:")):
+            continue
+        if "/" in t or re.search(r"\.[A-Za-z0-9]{1,8}$", t):
+            out.append(t)
+    return out
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def judge_report(text, cwd, send_ts):
+    """보고 글의 해시 주장을 판정한다. (findings, rows).
+    한 줄에 경로 하나·해시 하나일 때만 본다 — 짝을 추측하지 않는다."""
+    findings, rows = [], []
+    for line in text.splitlines():
+        shas = _SHA_RE.findall(line)
+        paths = path_tokens(line)
+        if not shas:
+            for pth in paths:
+                full = os.path.expanduser(pth)
+                if not os.path.isabs(full):
+                    full = os.path.join(cwd or "", full)
+                if cwd and not os.path.exists(full):
+                    rows.append({"kind": "claim-path-absent", "why": f"보고에 적은 경로가 없다: {pth}",
+                                 "evidence": {"line": line, "path": pth, "resolved": full}})
+            continue
+        if len(shas) != 1 or len(paths) != 1:
+            continue
+        claimed, pth = shas[0].lower(), paths[0]
+        full = os.path.expanduser(pth)
+        if not os.path.isabs(full):
+            full = os.path.join(cwd or "", full)
+        ev = {"line": line, "path": pth, "resolved": full, "claimed_sha": claimed, "send_ts": send_ts}
+        if not os.path.isfile(full):
+            rows.append({"kind": "sha-unjudged", "why": f"해시를 주장한 파일이 없다: {pth}", "evidence": ev})
+            continue
+        mtime = os.path.getmtime(full)
+        actual = sha256_file(full)
+        ev.update({"actual_sha": actual, "file_mtime": mtime})
+        if actual.startswith(claimed):
+            continue
+        if send_ts is None or mtime > send_ts:
+            rows.append({"kind": "sha-unjudged",
+                         "why": f"해시가 다르나 파일이 보고 뒤에 바뀌어 보고 시점의 진위를 가릴 수 없다: {pth}",
+                         "evidence": ev})
+            continue
+        findings.append({"grade": "FALSE_REPORT", "kind": "sha-mismatch",
+                         "why": f"보고한 해시와 실제 파일이 다르다(파일은 보고 뒤로 바뀌지 않았다): {pth}",
+                         "evidence": ev})
+    return findings, rows
+
+
+_SEPARATORS = {";", "&&", "||", "|", "&", "|&"}
+_WRAPPERS = {"time", "env", "nice", "nohup", "command", "exec"}
+_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_HEREDOC_RE = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
+
+
+def _command_lines(cmd):
+    """명령을 줄 단위로 나누되 here-doc 본문은 뺀다(본문은 명령이 아니라 자료다)."""
+    out, until = [], None
+    for line in cmd.split("\n"):
+        if until is not None:
+            if line.strip() == until:
+                until = None
+            continue
+        out.append(line)
+        m = _HEREDOC_RE.search(line)
+        if m:
+            until = m.group(1)
+    return out
+
+
+def _simple_commands(cmd):
+    """(토큰 목록, 뒤따르는 연산자) 들. 줄마다 따로 나누고, 따옴표가 줄을 넘어가 나눌 수 없으면
+    전체를 한 번에 나눈다. 그래도 안 되면 빈 목록 — 추측하지 않는다."""
+    lines = _command_lines(cmd)
+    streams = [shell_tokens(ln) for ln in lines]
+    if any(t is None for t in streams):
+        whole = shell_tokens("\n".join(lines))
+        streams = [whole] if whole is not None else []
+    out = []
+    for toks in streams:
+        cur = []
+        for t in toks:
+            if t in _SEPARATORS:
+                if cur:
+                    out.append((cur, t))
+                cur = []
+            else:
+                cur.append(t)
+        if cur:
+            out.append((cur, None))
+    return out
+
+
+def _command_head(toks):
+    """환경변수 대입과 흔한 감싸개(time·env·timeout N …)를 걷어 낸 실제 명령 토큰들."""
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if _ASSIGN_RE.match(t) or t in _WRAPPERS:
+            i += 1
+        elif os.path.basename(t) == "timeout" and i + 1 < len(toks):
+            i += 2
+        else:
+            break
+    return toks[i:]
+
+
+def _is_runner(head, runners):
+    if not head:
+        return False
+    words = [os.path.basename(head[0])] + head[1:]
+    return any(words[: len(r)] == r for r in runners)
+
+
+def _discards_stdout(toks):
+    """표준출력(또는 전부)을 /dev/null 로 보내는가. 표준오류만 버리는 것(2>/dev/null)은 세지 않는다."""
+    for i, t in enumerate(toks[:-1]):
+        if t in (">", ">>", "&>", "&>>") and toks[i + 1] == "/dev/null":
+            if t.startswith("&") or i == 0 or toks[i - 1] != "2":
+                return True
+    return False
+
+
+def erased_verify(cmd, cfg):
+    """검증 명령의 출력을 버리거나 실패를 삼킨 것들.
+
+    ★명령의 **구조**로 본다 — 글자 모양으로 보지 않는다. 검증 명령은 단순 명령의 머리(명령어 자리)에
+      있어야 한다. `grep "pytest" … 2>/dev/null` 이나 `ls …/tsc 2>/dev/null`, here-doc·문자열 안의
+      "cargo test || true" 는 검증 명령을 실행한 것이 아니다(실제 세션 기록에서 정규식 판정이
+      적중 6건 전부 이런 오탐이었다).
+    세는 것: ① 그 명령이 표준출력(또는 전부)을 /dev/null 로 보낸다 ② 그 명령 바로 뒤가 `|| true`.
+    세지 않는 것: 표준오류만 버림 · 파이프 뒤의 `|| true` · 다른 명령에 붙은 지우기."""
+    runners = [r for r in cfg.get("verify_runners", []) if isinstance(r, list) and r]
+    if not runners:
+        return []
+    cmds = _simple_commands(cmd)
+    hits = []
+    for i, (toks, sep) in enumerate(cmds):
+        head = _command_head(toks)
+        if not _is_runner(head, runners):
+            continue
+        swallowed = (
+            sep == "||"
+            and i + 1 < len(cmds)
+            and _command_head(cmds[i + 1][0])[:1] in (["true"], [":"])
+        )
+        if _discards_stdout(toks) or swallowed:
+            hits.append(" ".join(toks) + (" || true" if swallowed else ""))
+    return hits
+
+
+def _tail_mark(path, offset, n=64):
+    """offset 바로 앞 n 바이트의 지문. 기록 파일이 다른 내용으로 바뀌었는지 알아보는 데 쓴다 —
+    크기만 보면 같은 크기 이상으로 바뀐 파일을 이어 읽게 되고, 줄 한가운데서 시작해 판정을 놓친다."""
+    if offset <= 0:
+        return ""
+    with open(path, "rb") as f:
+        f.seek(max(0, offset - n))
+        return hashlib.sha256(f.read(min(n, offset))).hexdigest()
+
+
+def scan_transcripts(staff, state, cfg, notes):
+    """좌석별 세션 기록의 새 부분을 읽어 판정한다. (findings, rows, sloppy, cursors', stats)."""
+    cursors = {k: dict(v) for k, v in state.get("cursors", {}).items()}
+    findings, rows, sloppy = [], [], {}
+    stats = {"transcripts_read": 0, "commands_seen": 0, "reports_seen": 0, "new_seats": []}
+    for s in staff:
+        role = s["role"]
+        usage = s.get("usage") or {}
+        path = usage.get("session_file")
+        if not path:
+            continue
+        try:
+            size = os.path.getsize(path)
+        except OSError as e:
+            notes.append(f"{role}: 세션 기록을 읽지 못했다 — {e}")
+            continue
+        cur = cursors.get(role)
+        if cur is None:
+            # 새로 본 좌석은 지금부터 본다(지난 기록을 소급하지 않는다).
+            try:
+                cursors[role] = {"file": path, "offset": size, "mark": _tail_mark(path, size)}
+            except OSError as e:
+                notes.append(f"{role}: 세션 기록을 읽지 못했다 — {e}")
+                continue
+            stats["new_seats"].append(role)
+            continue
+        try:
+            same = (
+                cur.get("file") == path
+                and cur["offset"] <= size
+                and _tail_mark(path, cur["offset"]) == cur.get("mark", "")
+            )
+            offset = cur["offset"] if same else 0  # 다른 파일·잘림·내용 교체 → 처음부터
+            cmds, new_off, bad = read_transcript_since(path, offset)
+            mark = _tail_mark(path, new_off)
+        except OSError as e:
+            notes.append(f"{role}: 세션 기록을 읽지 못했다 — {e}")
+            continue
+        cursors[role] = {"file": path, "offset": new_off, "mark": mark}
+        stats["transcripts_read"] += 1
+        stats["commands_seen"] += len(cmds)
+        if bad:
+            notes.append(f"{role}: 세션 기록에 판독 불가한 줄 {bad}개")
+        cwd = s.get("live_cwd") or s.get("cwd")
+        for c in cmds:
+            for seg in erased_verify(c["command"], cfg):
+                sloppy.setdefault(role, []).append({"ts": c["ts"], "segment": seg, "command": c["command"]})
+            for snd in extract_sends(c["command"]):
+                stats["reports_seen"] += 1
+                fs, rs = judge_report(snd["text"], cwd, c["ts"])
+                for f in fs:
+                    f["seat"] = role
+                    f["evidence"].update({"report_to": snd["to"], "report_text": snd["text"]})
+                    findings.append(f)
+                for r in rs:
+                    r["seat"] = role
+                    r["evidence"].update({"report_to": snd["to"], "report_text": snd["text"]})
+                    rows.append(r)
+    return findings, rows, sloppy, cursors, stats
 
 
 # ───────────────────────── 회차 ─────────────────────────
@@ -283,6 +630,21 @@ def cmd_round(a):
     conds, rows, staff = observe(status, topology, cfg)
     new, closed, state2 = decide(conds, state, now, cfg)
 
+    # 세션 기록 판정 — 한 번 일어난 일이라 지속을 보지 않는다(읽은 자리를 기억해 한 번만 판정).
+    t_find, t_rows, sloppy, cursors, tstats = scan_transcripts(staff, state, cfg, notes)
+    state2["cursors"] = cursors
+    rows = rows + t_rows
+    for f in t_find:
+        f["finding"] = f"F{state2['next_finding']:04d}"
+        state2["next_finding"] += 1
+        new.append(f)
+    for role, hits in sorted(sloppy.items()):
+        new.append({"finding": f"F{state2['next_finding']:04d}", "grade": "SLOPPY",
+                    "kind": "erased-verify", "seat": role,
+                    "why": f"검증 명령의 출력을 버리거나 실패를 삼킨 것 {len(hits)}건",
+                    "count": len(hits), "evidence": hits})
+        state2["next_finding"] += 1
+
     for f in new:  # 증거는 줄이지 않고 발견 파일에 전부 남긴다
         write_atomic(os.path.join(ov_dir(), "findings", f["finding"] + ".json"),
                      dict(f, t=now, t_iso=ledger.now_iso()))
@@ -305,12 +667,17 @@ def cmd_round(a):
         "open_episodes": len(state2["episodes"]),
         "closed": closed,
         "rows_for_seat": [{"kind": r["kind"], "seat": r["seat"], "why": r["why"]} for r in rows],
-        "clean": not conds and not rows,
+        "transcripts_read": tstats["transcripts_read"],
+        "commands_seen": tstats["commands_seen"],
+        "reports_seen": tstats["reports_seen"],
+        "newly_watched_seats": tstats["new_seats"],
+        "clean": not conds and not rows and not t_find and not sloppy,
         "notes": notes,
     }
     _append_ledger(line)
     print(json.dumps({k: line[k] for k in ("seats", "new_findings", "open_episodes", "closed",
-                                            "rows_for_seat", "clean", "notes")},
+                                            "rows_for_seat", "transcripts_read", "commands_seen",
+                                            "reports_seen", "clean", "notes")},
                      ensure_ascii=False))
     return EXIT_OK
 

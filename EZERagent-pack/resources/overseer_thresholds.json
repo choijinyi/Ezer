@@ -9,6 +9,89 @@
   },
   "head_role": "master",
   "seat_role": "overseer",
-  "event_driven_roles": ["cso", "reviewer-*", "overseer*"],
-  "_event_driven_doc": "부름을 받아야 움직이는 좌석 — 오래 조용한 것이 정상이라 '놀기' 판정에서 뺀다. 멈춤(죽음·사라짐·귀먹음) 판정에서는 빼지 않는다."
+  "event_driven_roles": [
+    "cso",
+    "reviewer-*",
+    "overseer*"
+  ],
+  "_event_driven_doc": "부름을 받아야 움직이는 좌석 — 오래 조용한 것이 정상이라 '놀기' 판정에서 뺀다. 멈춤(죽음·사라짐·귀먹음) 판정에서는 빼지 않는다.",
+  "_verify_runners_doc": "출력이 곧 증거인 검증 명령 — 명령어 자리(단순 명령의 머리)에서 이 낱말열로 시작할 때만 검증 명령으로 본다. 첫 낱말은 경로를 떼고 비교한다.",
+  "verify_runners": [
+    [
+      "cargo",
+      "test"
+    ],
+    [
+      "cargo",
+      "check"
+    ],
+    [
+      "cargo",
+      "clippy"
+    ],
+    [
+      "cargo",
+      "build"
+    ],
+    [
+      "pytest"
+    ],
+    [
+      "python",
+      "-m",
+      "pytest"
+    ],
+    [
+      "python3",
+      "-m",
+      "pytest"
+    ],
+    [
+      "python",
+      "-m",
+      "unittest"
+    ],
+    [
+      "python3",
+      "-m",
+      "unittest"
+    ],
+    [
+      "npm",
+      "test"
+    ],
+    [
+      "npm",
+      "run",
+      "test"
+    ],
+    [
+      "bun",
+      "test"
+    ],
+    [
+      "go",
+      "test"
+    ],
+    [
+      "make",
+      "test"
+    ],
+    [
+      "make",
+      "check"
+    ],
+    [
+      "tsc"
+    ],
+    [
+      "ruff"
+    ],
+    [
+      "mypy"
+    ],
+    [
+      "eslint"
+    ]
+  ]
 }
