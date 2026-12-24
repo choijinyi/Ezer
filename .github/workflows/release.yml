@@ -88,9 +88,21 @@ jobs:
         shell: bash
         run: cd ui && bun test
 
+      # ★Rust 버전 고정(2026-12-24 · v0.13.20/21 macOS 빌드 실패의 원인):
+      #   Rust 1.100 부터 cargo 의 빌드 디렉터리가 `build/<pkg>-<hash>/out` → `build/<pkg>/<hash>/out` 로
+      #   한 단계 깊어졌다. tauri-build 2.6.2 는 OUT_DIR 에서 부모를 **고정 3단계** 올라가 target 디렉터리를
+      #   구하므로 새 구조에서는 `…/release/build` 를 target 으로 착각하고, 거기에 사이드카를 복사하려다
+      #   `build/EZERagent`(루트 패키지의 빌드 **디렉터리**)를 파일인 줄 알고 지우려 해 패닉한다
+      #   (macOS: "Operation not permitted" · Linux: "Is a directory"). Windows 는 사이드카가
+      #   `EZERagent.exe` 라 이름이 겹치지 않아 통과했다 — 그래서 macOS 만 깨졌다.
+      #   로컬 재현: `cargo +1.100.1 check`(src-tauri) 실패 · `cargo +1.99.1 check` 통과.
+      #   ▶해제 조건: tauri-build 를 2.7.0 이상으로 올리면(빌드 디렉터리를 이름으로 찾아 올라간다)
+      #     이 고정을 지우고 @stable 로 되돌린다. 2.7.0 은 tauri-utils ~2.10 을 요구하므로 tauri 본체와
+      #     함께 올려야 한다 — GUI 런타임이 바뀌는 일이라 릴리스 복구와 분리했다.
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: "1.99.1"
           targets: ${{ matrix.target }}
 
       - name: Rust cache
