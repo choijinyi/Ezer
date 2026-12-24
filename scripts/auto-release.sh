@@ -43,6 +43,14 @@ decide)
   SHIPPED=$(echo "$CHANGED" | grep -Ev '^(\.github/|docs/|[^/]+\.md$)' || true)
   if [ -z "$SHIPPED" ]; then
     echo "판정: 앱에 실리지 않는 경로만 변경(.github/·docs/·루트 *.md) — 릴리스 불요" >&2
+    # ★릴리스 워크플로(.github/workflows/release.yml) 수리도 이 판정에 걸린다 — 고친 워크플로로 다시
+    #   내야 할 릴리스(직전 태그의 빌드가 실패·일부만 게시)가 있어도 태그가 서지 않는다(2026-12-24
+    #   v0.13.20·21 사고: Rust 고정 수리를 머지했는데 릴리스가 돌지 않았다). 그때는 사람이 아는 길이
+    #   필요하다: 실리는 경로의 변경과 함께 main 에 올리거나, bump 뒤 vX.Y.Z 태그를 직접 민다.
+    if echo "$CHANGED" | grep -Eq '^\.github/workflows/(release|pack-release)\.yml$'; then
+      echo "주의: 릴리스 워크플로가 바뀌었지만 릴리스는 서지 않는다 — 직전 릴리스($BASE)가 불완전하면" \
+           "'bash scripts/auto-release.sh bump $NEXT' 뒤 v$NEXT 태그를 직접 밀어야 다시 나간다." >&2
+    fi
     echo "lane=none base=$BASE next=$NEXT"; exit 0
   fi
   NONPACK=$(echo "$SHIPPED" | grep -v '^EZERagent-pack/' || true)
