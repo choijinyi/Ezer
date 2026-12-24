@@ -3,6 +3,50 @@
 version = 4
 
 [[package]]
+name = "EZERagent"
+version = "0.13.19"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "dirs",
+ "flate2",
+ "libc",
+ "minisign",
+ "minisign-verify",
+ "portable-pty",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "strip-ansi-escapes",
+ "sysinfo",
+ "tar",
+ "tokio",
+ "vt100",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "EZERagent-app"
+version = "0.13.19"
+dependencies = [
+ "EZERagent",
+ "base64 0.22.1",
+ "libc",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-notification",
+ "tauri-plugin-process",
+ "tauri-plugin-single-instance",
+ "tauri-plugin-updater",
+ "tokio",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -781,50 +825,6 @@ name = "ctor-proc-macro"
 version = "0.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "52560adf09603e58c9a7ee1fe1dcb95a16927b17c127f0ac02d6e768a0e25bc1"
-
-[[package]]
-name = "EZERagent-app"
-version = "0.13.19"
-dependencies = [
- "base64 0.22.1",
- "EZERagent",
- "libc",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-notification",
- "tauri-plugin-process",
- "tauri-plugin-single-instance",
- "tauri-plugin-updater",
- "tokio",
-]
-
-[[package]]
-name = "EZERagent"
-version = "0.13.19"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "clap",
- "dirs",
- "flate2",
- "libc",
- "minisign",
- "minisign-verify",
- "portable-pty",
- "regex",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "strip-ansi-escapes",
- "sysinfo",
- "tar",
- "tokio",
- "vt100",
- "windows-sys 0.59.0",
-]
 
 [[package]]
 name = "darling"

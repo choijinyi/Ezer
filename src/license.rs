@@ -55,6 +55,16 @@ pub const PRO_FEATURES: &[(&str, &str)] = &[];
 
 /// 라이선스 파일 경로 — pack_dir 부모(~/.EZERagent). pack 전체 교체·재설치와 독립인 위치
 /// (.pack-accepted.json과 동일 base — 팩 갱신이 라이선스를 건드리지 않는다).
+/// 이 파일명이 라이선스 산출물인가 — 완전 초기화가 '보존' 판정에 쓴다.
+/// ★판정이 여기 있는 이유: `license.json` 리터럴은 이 파일만 다룬다는 정적 핀 계약
+/// (static_pin_license_json_literal_only_in_license_rs)이 있어, 호출처가 파일명을
+/// 직접 아는 순간 그 계약이 깨진다. 이름을 아는 곳은 license_paths 와 여기뿐이다.
+pub fn is_license_file_name(name: &str) -> bool {
+    let (lic, sig) = license_paths();
+    let base = |p: &PathBuf| p.file_name().map(|s| s.to_string_lossy().into_owned());
+    [base(&lic), base(&sig)].into_iter().flatten().any(|n| n == name)
+}
+
 fn license_paths() -> (PathBuf, PathBuf) {
     let base = crate::pack::pack_dir()
         .parent()

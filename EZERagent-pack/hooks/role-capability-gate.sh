@@ -3,6 +3,8 @@
 # reviewer-*/planner surface의 에이전트-내부 변형 도구(Edit/Write/NotebookEdit, write-shell Bash)를
 # **툴 실행 전** deny(producer≠evaluator: 리뷰어 산출물 자기수정 reward-hack 차단)해 코드로 봉쇄한다.
 # master/CSO/worker는 통과(full-trust).
+# overseer*(감독관 좌석)는 **보기만** 한다: 변형 도구 전부 deny, Bash 는 읽기 전용만 — EZERagent 는 읽기
+# 동사만, 감독 점검기는 좌석용 동사(rows·show·ledger·grade)만(round 는 데몬이 돌린다).
 #
 # ★두 hook 클래스 (EZERagent-hook.sh:6 불변 narrowing — 위반이 아니라 정밀화):
 #   (a) OBSERVABILITY hook (EZERagent-hook.sh) = **절대 차단 금지·항상 exit 0** — 텔레메트리가
@@ -47,7 +49,7 @@ if [ -z "$EZERAGENT_PY" ]; then
   # python(3) 전무 — role을 알 수 없으니 안전측: reviewer 환경이면 막아야 하나 role 판별 불가.
   # 환경변수로 role 힌트가 있으면 그것으로 fail-closed, 없으면 통과(무역할 가정).
   case "${EZERAGENT_SURFACE_ROLE:-}" in
-    reviewer*|planner|planner-*) echo "role-capability-gate: python missing — failing closed for reviewer/planner" >&2; exit 2 ;;
+    reviewer*|planner|planner-*|overseer*) echo "role-capability-gate: python missing — failing closed for reviewer/planner/overseer" >&2; exit 2 ;;
     *) exit 0 ;;
   esac
 fi
@@ -65,7 +67,7 @@ else
     EZERAGENT_SURFACE_ROLE="$(EZERagent surface-role 2>/dev/null | head -n1)"
     if [ -n "${EZERAGENT_SURFACE_ID:-}" ]; then
       case "$EZERAGENT_SURFACE_ROLE" in
-        reviewer*|planner|planner-*) printf '%s\n' "$EZERAGENT_SURFACE_ROLE" > "$CAPGATE_CACHE" 2>/dev/null ;;
+        reviewer*|planner|planner-*|overseer*) printf '%s\n' "$EZERAGENT_SURFACE_ROLE" > "$CAPGATE_CACHE" 2>/dev/null ;;
         "") [ -f "$CAPGATE_CACHE" ] && EZERAGENT_SURFACE_ROLE="$(head -n1 "$CAPGATE_CACHE" 2>/dev/null)" ;;
       esac
     fi
@@ -103,6 +105,66 @@ ALLOW_PATH_SUBSTRS = ("/.EZERagent/", "/logs/", "/log/", "/_round/")
 def is_reviewer_or_planner(role):
     role = (role or "").strip()
     return role.startswith("reviewer") or role == "planner" or role.startswith("planner-")
+
+
+def is_overseer(role):
+    return (role or "").strip().startswith("overseer")
+
+
+# 감독관 좌석이 부를 수 있는 것 — 전부 읽기. 목록 밖은 deny(새 동사가 생겨도 기본은 막힘).
+OVERSEER_CLI_READ = {"status", "list", "read-screen", "identify", "surface-role"}
+OVERSEER_TWIN_VERBS = {"rows", "show", "ledger", "grade"}
+OVERSEER_TWIN = "EZERagent_overseer.py"
+
+
+def _strip_exe(name):
+    base = os.path.basename(name.replace("\\", "/"))
+    return base[:-4] if base.lower().endswith(".exe") else base
+
+
+def overseer_bash_denied(command):
+    """감독관 좌석의 Bash 가 '보기'를 벗어나면 사유(str), 아니면 None. 해석 불가는 deny(fail-closed).
+    근본한계는 리뷰어와 같다(인터프리터 안에서 쓰는 것은 못 잡는다) — 송신만큼은 데몬 ACL 이 따로 막는다."""
+    if bash_has_write(command):
+        return "write-shell"
+    flat = command.replace("\n", " ; ").replace("\r", " ")
+    try:
+        lex = shlex.shlex(flat, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        tokens = list(lex)
+    except ValueError:
+        return "unparsable"
+    simple, cur = [], []
+    for t in tokens:
+        if is_separator(t):
+            if cur:
+                simple.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    if cur:
+        simple.append(cur)
+    for toks in simple:
+        i = 0
+        while i < len(toks):  # env 할당·래퍼를 건너 명령어 자리를 찾는다
+            name = toks[i].split("=", 1)[0]
+            if ("=" in toks[i] and name and name.replace("_", "").isalnum()) or toks[i] in WRAPPERS:
+                i += 1
+                continue
+            break
+        if i >= len(toks):
+            continue
+        rest = toks[i + 1:]
+        if _strip_exe(toks[i]) == "EZERagent":
+            verb = next((t for t in rest if not t.startswith("-")), None)
+            if verb not in OVERSEER_CLI_READ:
+                return "EZERagent %s" % (verb or "?")
+        for j, t in enumerate(toks):
+            if _strip_exe(t) == OVERSEER_TWIN:
+                verb = next((x for x in toks[j + 1:] if not x.startswith("-")), None)
+                if verb not in OVERSEER_TWIN_VERBS:
+                    return "%s %s" % (OVERSEER_TWIN, verb or "?")
+    return None
 
 
 def is_separator(tok):
@@ -192,7 +254,19 @@ def bash_has_write(command):
 
 
 def decide(tool, tool_input, role):
-    """(block: bool, reason). reviewer/planner만 차단 대상."""
+    """(block: bool, reason). reviewer/planner 와 overseer 만 차단 대상."""
+    if is_overseer(role):
+        if tool in MUTATION_TOOLS:
+            return True, "overseer is watch-only: no %s (어느 경로든)" % tool
+        if tool == "Bash":
+            cmd = tool_input.get("command") if isinstance(tool_input, dict) else ""
+            if not isinstance(cmd, str) or not cmd:
+                return False, "empty bash"
+            why = overseer_bash_denied(cmd)
+            if why:
+                return True, "overseer is watch-only: %s" % why
+            return False, "read-only bash allowed (overseer)"
+        return False, "non-mutation tool"
     if not is_reviewer_or_planner(role):
         return False, "not reviewer/planner (role=%r) — pass" % role
     if tool in MUTATION_TOOLS:
@@ -248,8 +322,8 @@ def main():
     try:
         data = json.loads(raw)
     except ValueError:
-        # JSON 파싱 실패 — reviewer면 fail-closed.
-        if is_reviewer_or_planner(role):
+        # JSON 파싱 실패 — reviewer·overseer 면 fail-closed.
+        if is_reviewer_or_planner(role) or is_overseer(role):
             print("role-capability-gate: malformed hook JSON — failing closed (reviewer)", file=sys.stderr)
             sys.exit(2)
         sys.exit(0)
@@ -261,6 +335,8 @@ def main():
     if block:
         # 진단은 stderr(transcript), 차단 판정은 modern JSON permission-decision(stdout)+exit 0.
         print("role-capability-gate DENY: %s [role=%s tool=%s]" % (reason, role, tool), file=sys.stderr)
+        if is_overseer(role):
+            emit_deny("%s surface는 보기만 한다 (watch only) — 발견은 grade 로만 적는다: %s" % (role, reason))
         emit_deny("%s surface는 producer 산출물 수정 금지 (producer != evaluator)" % (role or "reviewer"))
     sys.exit(0)
 
@@ -278,6 +354,30 @@ def self_test():
         ("reviewer-codex", "Bash", {"command": "npm install"}),
         ("reviewer-codex", "Bash", {"command": "cd x && cp a b"}),
         ("reviewer-codex", "Bash", {"command": "git 'push"}),  # 따옴표불일치 fail-closed
+        # 감독관 좌석: 변형 도구는 어느 경로든(리뷰어에게 허용되는 tmp 도) 막는다
+        ("overseer", "Edit", {"file_path": "/Users/x/dev/repo/src/a.rs"}),
+        ("overseer", "Write", {"file_path": "/tmp/notes.md"}),
+        ("overseer-2", "NotebookEdit", {"notebook_path": "/x/n.ipynb"}),
+        # 감독관 좌석: 쓰는 셸
+        ("overseer", "Bash", {"command": "rm -rf /x/build"}),
+        ("overseer", "Bash", {"command": "echo hi > /Users/x/f.txt"}),
+        ("overseer", "Bash", {"command": "git commit -m x"}),
+        # ★감독관 좌석: 다른 좌석에 닿는 것·좌석을 바꾸는 것
+        ("overseer", "Bash", {"command": "EZERagent send --to worker 'do this'"}),
+        ("overseer", "Bash", {"command": "EZERagent send --queued --to master x"}),
+        ("overseer", "Bash", {"command": "EZERagent send-key --to worker Return"}),
+        ("overseer", "Bash", {"command": "EZERagent feed push --title x --body y"}),
+        ("overseer", "Bash", {"command": "EZERagent close-surface surface:2"}),
+        ("overseer", "Bash", {"command": "EZERagent launch-agent --role worker --agent claude"}),
+        ("overseer", "Bash", {"command": "EZERagent claim-role master"}),
+        ("overseer", "Bash", {"command": "ls && /usr/local/bin/EZERagent send --to worker x"}),
+        ("overseer", "Bash", {"command": "env A=1 EZERagent.exe send --to worker x"}),
+        ("overseer", "Bash", {"command": "EZERagent"}),  # 동사 없음 — fail-closed
+        # ★감독관 좌석: 점검기를 대신 돌리지 않는다
+        ("overseer", "Bash", {"command": "python3 /p/bin/EZERagent_overseer.py round"}),
+        ("overseer", "Bash", {"command": "python3 -I \"$HOME/.EZERagent/pack/bin/EZERagent_overseer.py\" round --status-file x"}),
+        ("overseer", "Bash", {"command": "python3 /p/bin/EZERagent_overseer.py"}),
+        ("overseer", "Bash", {"command": "EZERagent status 'x"}),  # 따옴표불일치 fail-closed
     ]
     cases_allow = [
         # full-trust 역할은 무엇이든 통과
@@ -296,6 +396,16 @@ def self_test():
         ("reviewer-codex", "Write", {"file_path": "/tmp/review-notes.md"}),
         ("reviewer-codex", "Edit", {"file_path": "/Users/x/.EZERagent/scratch.txt"}),
         ("reviewer-codex", "Bash", {"command": "echo hi > /tmp/out.log"}),
+        # 감독관 좌석: 읽기와 자기 절차는 통과
+        ("overseer", "Bash", {"command": "python3 \"${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_overseer.py\" rows"}),
+        ("overseer", "Bash", {"command": "python3 /p/bin/EZERagent_overseer.py show --row R0001"}),
+        ("overseer", "Bash", {"command": "python3 /p/bin/EZERagent_overseer.py grade --row R0001 --grade IDLE --why '30분째 명령이 없다'"}),
+        ("overseer", "Bash", {"command": "python3 /p/bin/EZERagent_overseer.py grade --checkin"}),
+        ("overseer", "Bash", {"command": "python3 /p/bin/EZERagent_overseer.py ledger --tail 5"}),
+        ("overseer", "Bash", {"command": "EZERagent read-screen --surface surface:2"}),
+        ("overseer", "Bash", {"command": "EZERagent status --json"}),
+        ("overseer", "Bash", {"command": "cat /x/session.jsonl | tail -n 50"}),
+        ("overseer", "Bash", {"command": "grep -n round /x/ledger.jsonl && ls -la"}),
     ]
     fails = []
     for role, tool, ti in cases_block:

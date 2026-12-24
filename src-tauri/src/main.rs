@@ -1214,14 +1214,28 @@ async fn feed_list(status: Option<String>) -> Result<Value, String> {
     rpc("feed.list", json!({"status": status})).await
 }
 
+/// ★오퍼레이터 토큰을 첨부하는 **유일한 지점**. 데몬이 기동마다 state_dir에 발급해 둔
+/// `operator.token`(unix 0600)을 매 호출 신선 재독해 붙인다 — 데몬 재시작으로 토큰이 바뀌어도
+/// 다음 [허용]이 바로 맞는다. 데몬은 이 값이 보관본과 일치할 때만 §3.2 자기승인 가드를 면제한다
+/// (GUI는 어떤 pane에도 귀속되지 않아 그 가드의 fail-closed 분기에 걸린다 — 토큰 없이는 오너가
+/// 에이전트의 승인 요청을 하나도 허용할 수 없다).
+/// ★첨부 범위를 넓히지 마라 — 공용 CLI는 어떤 경로에서도 이 키를 붙이지 않는다. 자동 경로가
+/// 이 키를 쓰기 시작하면 그만큼 자기승인 가드가 열린다.
+fn operator_token() -> Option<String> {
+    let path = EZERagent::state_dir(&default_socket()).join("operator.token");
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 #[tauri::command]
 async fn feed_reply(request_id: String, decision: String) -> Result<(), String> {
-    rpc(
-        "feed.reply",
-        json!({"request_id": request_id, "decision": decision}),
-    )
-    .await
-    .map(|_| ())
+    let mut params = json!({"request_id": request_id, "decision": decision});
+    if let Some(tok) = operator_token() {
+        params["operator_token"] = Value::String(tok);
+    }
+    rpc("feed.reply", params).await.map(|_| ())
 }
 
 /// Attach: 부서 소켓의 surface PTY 출력을 base64 이벤트로 webview에 스트리밍.
@@ -1650,6 +1664,59 @@ async fn allocate_dept_daemon(app: AppHandle, catalog_key: Option<String>) -> Re
                 obj.insert("display_name".into(), json!(disp));
             }
         }
+    }
+    Ok(info)
+}
+
+/// ★말로 팀 만들기 — 오너가 확인 창에서 [만들기]를 누르면 여기로 온다.
+///
+/// 순서가 이 함수의 전부다: 검증 → 지금도 대기 중인지 대조 → 미션·카탈로그 준비 → 부서 생성 →
+/// **생성 성공 뒤에만** 피드 항목 해소. 먼저 해소하면 생성이 실패했을 때 "오너가 만들기로 했는데
+/// 팀이 없다"가 기록만 남은 채 사라진다. UI 는 이 명령 하나만 부른다 — 카드의 [허용]으로
+/// feed_reply 를 직접 부르면 항목만 닫히고 팀은 서지 않는다.
+///
+/// `body` 는 카드에 실린 제안 본문 그대로다. 여기서 **정규화하지 않는다** — 오너가 확인 창에서
+/// 본 글자가 곧 만들어지는 글자여야 한다.
+#[tauri::command]
+async fn create_team_from_proposal(
+    app: AppHandle,
+    request_id: String,
+    body: String,
+) -> Result<Value, String> {
+    let spec = EZERagent::team_spec::parse_body(&body)?;
+    if spec.id != request_id {
+        return Err("카드의 제안 id 와 본문 id 가 다르다 — 카드를 다시 열어 확인하라".into());
+    }
+    // TOCTOU: 확인 창이 떠 있는 동안 대표 자리가 제안을 거두거나 고쳐 올렸을 수 있다.
+    let list = rpc("feed.list", json!({"status": "pending"})).await?;
+    EZERagent::team_create::match_pending(&list, &spec)?;
+
+    let home = EZERagent::home_dir();
+    let paths = EZERagent::team_create::paths();
+    let account = EZERagent::team_create::primary_account();
+    let key = EZERagent::team_create::prepare(
+        &paths,
+        &spec,
+        &account,
+        &home.to_string_lossy(),
+    )?;
+
+    // 부서 생성은 기존 경로가 그대로 한다(코어 재구현 금지).
+    let info = allocate_dept_daemon(app, Some(key.clone())).await?;
+
+    // 생성 성공 뒤에만 해소한다. 오퍼레이터 토큰이 붙어야 데몬이 받아 준다(팀 제안의 해소는
+    // 오너 GUI 전용 — feed_reply 와 같은 근거·같은 신뢰수준).
+    let mut params = json!({"request_id": spec.id, "decision": "allow"});
+    if let Some(tok) = operator_token() {
+        params["operator_token"] = Value::String(tok);
+    }
+    if let Err(e) = rpc("feed.reply", params).await {
+        // 팀은 이미 섰다 — 실패를 삼키지 않고 알린다. 항목은 대기로 남으므로 오너가 카드에서
+        // 다시 처리할 수 있고, 같은 제안을 다시 만들어도 mission_key 멱등이 중복 부서를 막는다.
+        return Err(format!(
+            "팀('{}')은 만들어졌지만 승인 피드 항목을 닫지 못했다: {e}",
+            spec.display
+        ));
     }
     Ok(info)
 }
@@ -2566,6 +2633,7 @@ fn main() {
             install_pack_update,
             launch_dept_daemon,
             allocate_dept_daemon,
+            create_team_from_proposal,
             stop_dept_daemon,
             stop_dept_daemon_by_socket,
             rotate_dept_daemon,

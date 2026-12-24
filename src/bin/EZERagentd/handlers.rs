@@ -168,6 +168,30 @@ pub fn glob_match(pattern: &str, value: &str) -> bool {
 
 /// T1-3 발신자 소속 surface 해석: peer pid의 조상 체인에서 surface 루트 pid를 찾는다.
 /// (EZERagent CLI 프로세스는 pane 셸의 자손이므로 조상 추적으로 소속 pane이 확정된다)
+/// 요청에 실린 `operator_token` 이 **이 데몬이 기동 시 발급한 값**과 일치하는가.
+/// 부재·불일치·데몬 미발급(None·빈 값) 전부 false = fail-closed.
+fn operator_token_ok(daemon: &Daemon, params: &Value) -> bool {
+    param_str(params, "operator_token")
+        .zip(daemon.operator_token.as_deref())
+        .map(|(t, d)| !d.is_empty() && ct_eq(&t, d))
+        .unwrap_or(false)
+}
+
+/// 조기반환 없는 바이트 비교. `t == d`는 첫 불일치에서 즉시 끊겨, 응답 지연이 "토큰이 몇
+/// 바이트까지 맞았는가"의 오라클이 될 수 있다. 길이는 비밀이 아니므로(발급값은 항상 32바이트
+/// hex = 64자) 길이 불일치는 즉시 false로 떨어뜨리고, 같은 길이끼리만 전 바이트를 누적 비교한다.
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn resolve_caller_surface(daemon: &Daemon, caller_pid: u32) -> Option<u64> {
     {
         let cache = daemon.caller_cache.lock().unwrap();
@@ -559,6 +583,19 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
 
         "system.identify" => {
             let caller = params.get("caller").cloned().unwrap_or(Value::Null);
+            // caller 는 호출자가 env 로 **주장**한 값이다. caller_verified 는 커널이 알려 준 peer pid 를
+            // pane 까지 거슬러 올라가 얻은 값이고, 역할은 roles 맵(권한의 진실)에서 읽는다 — 위조할 수 없다.
+            // pane 밖 호출자·미상이면 null. 감독 판정처럼 "누가 불렀는가"가 곧 권한인 곳이 이 값을 쓴다.
+            let caller_verified = caller_pid
+                .and_then(|p| resolve_caller_surface(daemon, p))
+                .map(|sid| {
+                    let roles = daemon.roles.lock().unwrap();
+                    let mut held: Vec<String> =
+                        roles.iter().filter(|(_, v)| **v == sid).map(|(k, _)| k.clone()).collect();
+                    held.sort();
+                    json!({"surface_id": sid, "surface_ref": format!("surface:{sid}"), "roles": held})
+                })
+                .unwrap_or(Value::Null);
             Reply::Single(ok_response(
                 &id,
                 json!({
@@ -569,6 +606,7 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
                     "latest_seq": daemon.bus.latest_seq(),
                     "surface_count": daemon.surfaces.lock().unwrap().len(),
                     "caller": caller,
+                    "caller_verified": caller_verified,
                 }),
             ))
         }
@@ -1201,6 +1239,108 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
             Reply::Single(ok_response(&id, json!({"surface_id": sid, "title": title})))
         }
 
+        // ★권한 회수: 권한 역할(master·cso)이 **죽은** 타 좌석을 grace 없이 즉시 회수한다.
+        //
+        // 왜 surface.close 로 안 되는가: close 는 "자기 좌석만"이 계약이고(위 arm), 그 계약은
+        // 남의 살아있는 pane 을 닫는 사고를 막는 핵심이라 완화해선 안 된다. 그래서 죽은 좌석
+        // 전용의 **별도 동사**를 둔다 — 완화가 아니라 분리다.
+        //
+        // 기다리면 어차피 governance 의 reap_exited_surfaces 가 치운다(역할 60초·비역할 10초).
+        // 이 동사는 그 60초를 못 기다리는 경우를 위한 것이다 — 역할 주소가 죽은 좌석에 묶여
+        // 있으면 그 역할로 새 노드를 못 세운다.
+        //
+        // 세 가지를 모두 만족할 때만 회수한다(어느 하나라도 아니면 거부):
+        //   ① 호출자가 커널 peer pid 로 확정된 pane 이고(익명 금지 — claim_role 과 같은 신원 모델),
+        //   ② 그 pane 이 master 또는 cso 역할을 **실제로 보유**하며(자기신고 금지),
+        //   ③ 대상 좌석이 exited 다. **살아있는 좌석은 어떤 조합에서도 거부**한다.
+        "surface.reap" => {
+            let Some(sid) = resolve_surface_id(&params) else {
+                return Reply::Single(err_response(&id, "invalid_params", "missing surface_id"));
+            };
+            let Some(cpid) = caller_pid else {
+                return Reply::Single(err_response(
+                    &id,
+                    "reap_denied",
+                    "surface.reap denied: caller identity unresolved (anonymous reap is refused)",
+                ));
+            };
+            let Some(caller_sid) = resolve_caller_surface(daemon, cpid) else {
+                return Reply::Single(err_response(
+                    &id,
+                    "reap_denied",
+                    "surface.reap denied: caller is not a known pane",
+                ));
+            };
+            // 권한 판정은 roles 맵이 진실 — pane 이 자기 역할을 주장하는 값은 보지 않는다.
+            let authority = {
+                let roles = daemon.roles.lock().unwrap();
+                ["master", "cso"]
+                    .iter()
+                    .find(|r| roles.get(**r).copied() == Some(caller_sid))
+                    .map(|r| r.to_string())
+            };
+            let Some(authority) = authority else {
+                daemon.bus.publish(
+                    "surface.reap_denied",
+                    "surface",
+                    Some(sid),
+                    json!({"requested_surface": sid, "caller_surface": caller_sid,
+                           "reason": "caller holds no authority role"}),
+                );
+                return Reply::Single(err_response(
+                    &id,
+                    "reap_denied",
+                    "surface.reap denied: only master or cso may reap another seat",
+                ));
+            };
+            // ★살아있는 좌석 불가침 — 이 게이트가 이 동사의 존재 이유다.
+            let (exists, exited, role) = {
+                let surfaces = daemon.surfaces.lock().unwrap();
+                match surfaces.get(&sid) {
+                    None => (false, false, None),
+                    Some(s) => (
+                        true,
+                        s.exited.load(Ordering::Relaxed),
+                        s.role.lock().unwrap().clone(),
+                    ),
+                }
+            };
+            if !exists {
+                return Reply::Single(err_response(
+                    &id,
+                    "not_found",
+                    &format!("surface {sid} not found"),
+                ));
+            }
+            if !exited {
+                daemon.bus.publish(
+                    "surface.reap_denied",
+                    "surface",
+                    Some(sid),
+                    json!({"requested_surface": sid, "caller_surface": caller_sid,
+                           "authority": authority, "reason": "target seat is alive"}),
+                );
+                return Reply::Single(err_response(
+                    &id,
+                    "reap_denied",
+                    &format!("surface.reap denied: surface {sid} is alive (only a dead seat can be reaped)"),
+                ));
+            }
+            match governance::close_surface(daemon, sid, governance::CloseCause::Reap) {
+                Ok(()) => {
+                    daemon.bus.publish(
+                        "surface.reaped",
+                        "surface",
+                        Some(sid),
+                        json!({"surface_ref": EZERagent::surface_ref(sid),
+                               "reason": "authority_reap", "role": role,
+                               "by": authority, "by_surface": caller_sid}),
+                    );
+                    Reply::Single(ok_response(&id, json!({"reaped": sid, "role": role})))
+                }
+                Err(e) => Reply::Single(err_response(&id, "reap_failed", &e)),
+            }
+        }
         "surface.close" => {
             let Some(sid) = resolve_surface_id(&params) else {
                 return Reply::Single(err_response(&id, "invalid_params", "missing surface_id"));
@@ -1782,6 +1922,63 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
                 matches!(t.as_str(), "a" | "b" | "c" | "d").then_some(t)
             });
 
+            // ★팀 만들기 제안 잠금 — 이 kind 의 항목만 대상이다(다른 kind 는 바이트 무변경).
+            // 사고 방지 층이다: 에이전트의 오해·실수로 팀이 생기거나 오너 확인이 건너뛰어지는 일을
+            // 막는다. 같은 UID 로 raw RPC 를 보내는 고의 우회까지 막는 보안 경계는 아니다.
+            let (kind, title, body, tier, wait) = if kind == EZERagent::team_spec::KIND {
+                use EZERagent::team_spec as ts;
+                // 본문은 데몬이 다시 판독·검증한다 — 클라이언트가 보낸 제목·tier 는 버린다.
+                let spec = match ts::parse_body(&body) {
+                    Ok(s) => s,
+                    Err(e) => return Reply::Single(err_response(&id, "invalid_params", &e)),
+                };
+                // id 는 본문과 feed request_id 가 같아야 한다. 어긋나면 카드와 본문이 서로 다른
+                // 제안을 가리킨다(확인 창은 본문을, 해소는 request_id 를 따른다).
+                if spec.id != request_id {
+                    return Reply::Single(err_response(
+                        &id,
+                        "invalid_params",
+                        "팀 제안의 본문 id 와 request_id 가 다르다",
+                    ));
+                }
+                // ① 제안자 — 본부 레인의 master 좌석. 역할은 roles 맵이 진실이고, 발신 좌석은
+                // 커널 peer pid 로만 확정한다(pane 의 자기신고를 보지 않는다).
+                let publisher_sid = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
+                let publisher_role = publisher_sid.and_then(|sid| {
+                    let roles = daemon.roles.lock().unwrap();
+                    roles
+                        .iter()
+                        .find(|(_, v)| **v == sid)
+                        .map(|(k, _)| k.clone())
+                });
+                let is_dept_lane = EZERagent::is_dept_socket(&daemon.socket_path);
+                if let Err(e) = ts::publisher_ok(is_dept_lane, publisher_role.as_deref()) {
+                    return Reply::Single(err_response(&id, "team_publisher_denied", &e));
+                }
+                // ② 건수(대기 1건·24시간 3건)는 **항목을 넣는 임계영역 안에서** 센다 — 아래
+                // feed_items 락 구간. 여기서 미리 세고 나중에 넣으면 동시 push 두 건이 둘 다
+                // 상한을 통과해 대기 2건이 생긴다.
+                // ③ 제목·tier·wait 는 데몬이 고정한다. tier=d → 원격 채널 버튼 미러 없음(오너가
+                // 앱의 확인 창에서 원문을 보고 정할 결정이다). wait 금지 → 대표 자리가 제안 하나에
+                // 묶여 응답 못 하는 상태로 남지 않는다.
+                if wait {
+                    return Reply::Single(err_response(
+                        &id,
+                        "invalid_params",
+                        "팀 만들기 제안은 wait 로 올리지 않는다 — 제안을 올려두고 할 일을 계속한다",
+                    ));
+                }
+                (
+                    kind,
+                    ts::title_for(&spec),
+                    ts::to_body(&spec),
+                    Some("d".to_string()),
+                    false,
+                )
+            } else {
+                (kind, title, body, tier, wait)
+            };
+
             let item = FeedItem {
                 request_id: request_id.clone(),
                 kind: kind.clone(),
@@ -1810,6 +2007,18 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
                         "invalid_params",
                         "duplicate request_id",
                     ));
+                }
+                // ★팀 제안 ② 건수 판정 — 세는 것과 넣는 것이 같은 임계영역이어야 동시 push 가
+                // 상한을 넘기지 못한다(대기 상한이 1건이라 레이스 한 번이 곧 위반이다).
+                if kind == EZERagent::team_spec::KIND {
+                    if let Err(e) = EZERagent::team_spec::admit(
+                        items
+                            .iter()
+                            .map(|i| (i.kind.as_str(), i.status.as_str(), i.created_at)),
+                        item.created_at,
+                    ) {
+                        return Reply::Single(err_response(&id, "team_rate_denied", &e));
+                    }
                 }
                 items.push(item.clone());
                 // 메모리 무한 누적 차단: 한도 초과 시 가장 오래된 종결 항목부터 퇴출
@@ -1853,7 +2062,14 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
             match rx {
                 None => Reply::Single(ok_response(
                     &id,
-                    json!({"request_id": request_id, "status": "pending"}),
+                    // team_gate 표지 — 이 잠금을 아는 데몬임을 밝힌다. CLI 는 표지가 없으면 상대가
+                    // 구버전이라고 보고 스스로 제안을 거둔다(잠금 없는 데몬에 제안을 남겨 두면
+                    // 아무 좌석이나 그것을 allow 로 해소할 수 있다).
+                    if kind == EZERagent::team_spec::KIND {
+                        json!({"request_id": request_id, "status": "pending", "team_gate": 1})
+                    } else {
+                        json!({"request_id": request_id, "status": "pending"})
+                    },
                 )),
                 Some(rx) => Reply::FeedWait {
                     id,
@@ -1874,7 +2090,7 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
             // M7: 해소는 단일 경로(resolve_feed_item)에 위임한다. 위임 전 precheck로 ①존재 여부
             // ②already-resolved를 구분(resolve_feed_item은 둘 다 None)하고, 자기승인 판정용 발행자
             // pid/pgid를 캡처한다.
-            let (pub_pid, pub_pgid, pub_sid) = {
+            let (pub_pid, pub_pgid, pub_sid, item_kind) = {
                 let items = daemon.feed_items.lock().unwrap();
                 match items.iter().find(|i| i.request_id == request_id) {
                     None => {
@@ -1891,7 +2107,12 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
                             "item already resolved",
                         ))
                     }
-                    Some(item) => (item.publisher_pid, item.publisher_pgid, item.publisher_surface),
+                    Some(item) => (
+                        item.publisher_pid,
+                        item.publisher_pgid,
+                        item.publisher_surface,
+                        item.kind.clone(),
+                    ),
                 }
             };
             // §3.2 표면정책 — 자기승인 차단(M4 pgid + MED-2 surface 격상): 발행자와 승인자가 pid·pgid·
@@ -1901,15 +2122,46 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
             // resolve_caller_surface는 내부에서 surfaces 락을 잡으므로 위 임계영역 밖에서 호출한다.
             let caller_pgid = caller_pid.and_then(crate::state::pgid_of);
             let caller_sid = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
-            if crate::state::is_self_approval(
-                pub_pid,
-                pub_pgid,
-                pub_sid,
-                caller_pid,
-                caller_pgid,
-                caller_sid,
-                &decision,
-            ) && crate::state::deny_self_approve_policy()
+            // ★GUI 오퍼레이터 승인: GUI(Tauri 백엔드)가 state_dir의 operator.token을 읽어 첨부한
+            // 토큰이 데몬 보관본과 일치하면 §3.2 가드 검사 전체를 건너뛴다(정상 resolve 직행).
+            // GUI는 어떤 surface에도 귀속되지 않아(caller_sid=None) 위 가드의 '미귀속 외부 승인'
+            // fail-closed 분기에 걸려, pane이 올린 항목(=에이전트 승인 요청 전부)을 하나도 허용할
+            // 수 없었다 — 오너가 [허용]을 눌러도 self_approval_denied 였다. 토큰은 "오퍼레이터
+            // (사람) 세션" 증명이다(사고 방지용·M11 수준).
+            // 불일치·부재 = 아래 기존 판정 그대로(하위호환: 구 GUI+신 데몬=현행 동작).
+            // ★면제 범위를 넓히지 마라 — 이 키는 Tauri 백엔드 한 곳에서만 붙는다. CLI·워커가
+            // 붙이기 시작하면 자기승인 가드가 그만큼 열린다.
+            let operator_ok = operator_token_ok(daemon, &params);
+            // ★팀 만들기 제안의 해소는 좁다 — 오너 GUI(오퍼레이터 토큰)이면 어떤 결정이든,
+            // 아니면 발행 좌석 자신의 superseded 만. 다른 좌석의 allow 는 오너 확인을 건너뛰고
+            // 팀을 만드는 길이고, deny 는 오너에게 가야 할 카드를 에이전트가 대신 소각하는 길이다.
+            // (이 판정은 §3.2 자기승인 가드보다 **먼저** 본다 — 자기승인 가드는 superseded 를
+            // allow 가 아니라서 통과시키므로, 순서가 뒤바뀌면 좁은 쪽이 먼저 열린다.)
+            if item_kind == EZERagent::team_spec::KIND
+                && !EZERagent::team_spec::reply_allowed(
+                    &decision,
+                    operator_ok,
+                    caller_sid,
+                    pub_sid,
+                )
+            {
+                return Reply::Single(err_response(
+                    &id,
+                    "team_reply_denied",
+                    EZERagent::team_spec::REPLY_DENIED,
+                ));
+            }
+            if !operator_ok
+                && crate::state::is_self_approval(
+                    pub_pid,
+                    pub_pgid,
+                    pub_sid,
+                    caller_pid,
+                    caller_pgid,
+                    caller_sid,
+                    &decision,
+                )
+                && crate::state::deny_self_approve_policy()
             {
                 return Reply::Single(err_response(
                     &id,
@@ -2594,7 +2846,12 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
                                "embedded_pack_hash": EZERagent::pack::embedded_pack_hash(),
                                "protocol_version": EZERagent::pack::PHOENIX_PROTOCOL_VERSION,
                                // (W4) 데몬 전체 파서 패닉 격리 누적 — health 신호.
-                               "parser_panics": daemon.parser_panics_total.load(Ordering::Relaxed)},
+                               "parser_panics": daemon.parser_panics_total.load(Ordering::Relaxed),
+                               // 이 데몬의 상태 디렉터리와 레인 종류 — 감독 점검기가 명부(topology.json)를
+                               // 찾고 "본부냐 부서냐"를 가리는 데 쓴다. 경로 계산식(OS별·부서 슬러그)을
+                               // 파이썬에 한 벌 더 두지 않으려고 데몬이 자기 값을 말해 준다.
+                               "state_dir": crate::state::state_dir(&daemon.socket_path).to_string_lossy(),
+                               "is_dept_lane": EZERagent::is_dept_socket(&daemon.socket_path)},
                     "surfaces": list,
                     "feed": {"pending": pending, "oldest_pending_age_secs": oldest_age},
                     "health_recent": health_recent,
@@ -5241,6 +5498,116 @@ mod tests {
         );
     }
 
+    fn reap_surface_rpc(daemon: &Arc<Daemon>, surface_id: u64, caller_pid: Option<u32>) -> Value {
+        let req = Request {
+            id: json!(1),
+            method: "surface.reap".into(),
+            params: json!({ "surface_id": surface_id }),
+        };
+        let Reply::Single(resp) = dispatch(daemon, req, caller_pid) else {
+            panic!("expected single reply");
+        };
+        resp
+    }
+
+    /// 죽은 좌석으로 표시 — 셸 EOF 수확 경로(state.rs)와 동일하게 exited·exited_at을 함께 stamp.
+    fn mark_exited(daemon: &Arc<Daemon>, sid: u64) {
+        let surfaces = daemon.surfaces.lock().unwrap();
+        let s = surfaces.get(&sid).expect("surface exists");
+        s.exited.store(true, Ordering::Relaxed);
+        *s.exited_at.lock().unwrap() = Some(std::time::Instant::now());
+    }
+
+    /// surface.reap의 존재 이유: master·cso가 남의 **죽은** 좌석을 grace 없이 즉시 회수해
+    /// 역할 매핑을 놓게 한다(close는 자기 좌석만, watchdog reap은 역할 좌석에 60초 grace).
+    /// 역할 매핑이 풀려야 신규 pane이 claim-role로 승계할 수 있다.
+    #[test]
+    fn reap_releases_dead_foreign_role_seat() {
+        let daemon = claim_daemon();
+        let master = make_surface(&daemon, Some("master"));
+        let dead = make_surface(&daemon, Some("worker-1"));
+        let master_pid = 993_301_u32;
+        bind_caller(&daemon, master_pid, master);
+        mark_exited(&daemon, dead);
+
+        let resp = reap_surface_rpc(&daemon, dead, Some(master_pid));
+        assert_eq!(resp["ok"], json!(true), "master의 죽은 좌석 회수가 막혔다 (응답: {resp})");
+        assert_eq!(resp["result"]["role"], json!("worker-1"));
+        assert!(
+            !daemon.surfaces.lock().unwrap().contains_key(&dead),
+            "회수가 통과했는데 surface가 맵에 남아 있다"
+        );
+        assert!(
+            !daemon.roles.lock().unwrap().contains_key("worker-1"),
+            "회수 후에도 역할 매핑이 남아 있다 — 신규 pane이 승계할 수 없다"
+        );
+        // Reap은 부활 대상이라 묘비를 남기지 않는다(phoenix가 desired_roster로 되살린다).
+        assert!(
+            !daemon.tombstones.lock().unwrap().contains("worker-1"),
+            "reap이 묘비를 남겼다 — phoenix 부활이 영구 차단된다"
+        );
+    }
+
+    /// ★살아있는 좌석 불가침 — 이 게이트가 없으면 reap은 '권한자 전용 강제 종료'가 된다.
+    #[test]
+    fn reap_rejects_live_seat() {
+        let daemon = claim_daemon();
+        let master = make_surface(&daemon, Some("master"));
+        let live = make_surface(&daemon, Some("worker-1"));
+        let master_pid = 993_302_u32;
+        bind_caller(&daemon, master_pid, master);
+
+        let resp = reap_surface_rpc(&daemon, live, Some(master_pid));
+        assert_eq!(resp["ok"], json!(false), "살아있는 좌석이 회수됐다 (응답: {resp})");
+        assert_eq!(resp["error"]["code"], json!("reap_denied"));
+        assert!(
+            daemon.surfaces.lock().unwrap().contains_key(&live),
+            "거부됐는데 surface가 닫혔다"
+        );
+        assert_eq!(
+            daemon.roles.lock().unwrap().get("worker-1").copied(),
+            Some(live),
+            "거부됐는데 역할 매핑이 정리됐다"
+        );
+    }
+
+    /// 권한 게이트: roles 맵이 진실 — 워커 pane은 죽은 좌석이어도 남의 좌석을 회수할 수 없다.
+    #[test]
+    fn reap_rejects_non_authority_caller() {
+        let daemon = claim_daemon();
+        let worker = make_surface(&daemon, Some("worker-1"));
+        let dead = make_surface(&daemon, Some("cso"));
+        let worker_pid = 993_303_u32;
+        bind_caller(&daemon, worker_pid, worker);
+        mark_exited(&daemon, dead);
+
+        let resp = reap_surface_rpc(&daemon, dead, Some(worker_pid));
+        assert_eq!(resp["ok"], json!(false), "비권한 pane의 회수가 통과했다 (응답: {resp})");
+        assert_eq!(resp["error"]["code"], json!("reap_denied"));
+        assert_eq!(
+            daemon.roles.lock().unwrap().get("cso").copied(),
+            Some(dead),
+            "거부됐는데 역할 매핑이 정리됐다"
+        );
+    }
+
+    /// 익명 발신(caller_pid None = 데몬 내부 경로)도 거부 — close와 달리 reap은 남의 좌석을
+    /// 대상으로 하므로 신원 미해결을 통과로 쳐서는 안 된다(데몬 내부는 close_surface를 직접 호출).
+    #[test]
+    fn reap_rejects_anonymous_caller() {
+        let daemon = claim_daemon();
+        let dead = make_surface(&daemon, Some("worker-1"));
+        mark_exited(&daemon, dead);
+
+        let resp = reap_surface_rpc(&daemon, dead, None);
+        assert_eq!(resp["ok"], json!(false), "익명 회수가 통과했다 (응답: {resp})");
+        assert_eq!(resp["error"]["code"], json!("reap_denied"));
+        assert!(
+            daemon.surfaces.lock().unwrap().contains_key(&dead),
+            "거부됐는데 surface가 닫혔다"
+        );
+    }
+
     /// 대조군 ①: 자기 surface close는 통과 (cs == sid). 정상 종료 경로 박제.
     #[test]
     fn close_allows_self() {
@@ -5369,6 +5736,65 @@ mod tests {
             .iter()
             .find(|v| v["surface_id"].as_u64() == Some(sid))
             .expect("surface entry present")
+    }
+
+    #[test]
+    fn identify_reports_kernel_verified_caller_roles() {
+        // env 로 주장한 caller 와 별개로, peer pid 로 확인된 pane 과 그 pane 이 가진 역할을 돌려준다.
+        let daemon = isolated_daemon();
+        let seat = make_surface(&daemon, Some("overseer"));
+        let pid = 4_100_001u32;
+        daemon.caller_cache.lock().unwrap().insert(pid, (Some(seat), crate::state::now_epoch(), None));
+        let call = |caller_pid: Option<u32>| {
+            let req = Request {
+                id: json!(1),
+                method: "system.identify".into(),
+                params: json!({"caller": {"surface_id": 999, "surface_ref": "surface:999"}}),
+            };
+            let Reply::Single(resp) = dispatch(&daemon, req, caller_pid) else {
+                panic!("expected single reply");
+            };
+            resp["result"].clone()
+        };
+        let r = call(Some(pid));
+        assert_eq!(r["caller_verified"]["surface_id"], json!(seat), "{r}");
+        assert_eq!(r["caller_verified"]["roles"], json!(["overseer"]), "{r}");
+        // 주장값은 그대로 메아리칠 뿐 — 검증값을 바꾸지 못한다.
+        assert_eq!(r["caller"]["surface_id"], json!(999), "{r}");
+        // pane 밖 호출자(pid 미상)는 null — 주장값이 있어도 검증된 것으로 승격되지 않는다.
+        assert_eq!(call(None)["caller_verified"], Value::Null);
+    }
+
+    #[test]
+    fn org_status_reports_lane_identity() {
+        // 감독 점검기가 "여기가 부서인가 본부인가"를 소켓 경로를 다시 해석하지 않고 데몬에게 묻는다 —
+        // 받는 곳(부서 대표 건 → 본부 · 본부 대표 건 → 오너)이 이 한 값에 달려 있다.
+        let call = |daemon: &Arc<Daemon>| {
+            let req = Request { id: json!(1), method: "org.status".into(), params: json!({}) };
+            let Reply::Single(resp) = dispatch(daemon, req, None) else {
+                panic!("expected single reply");
+            };
+            resp["result"]["daemon"].clone()
+        };
+        let base = isolated_daemon();
+        let d = call(&base);
+        assert_eq!(d["is_dept_lane"], json!(false), "{d}");
+        assert_eq!(
+            d["state_dir"].as_str().map(std::path::PathBuf::from),
+            Some(crate::state::state_dir(&base.socket_path)),
+            "{d}"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "EZERagent-dept-lanetest-{}-{}",
+            std::process::id(),
+            crate::state::now_epoch() as u64
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let dept = Daemon::new(dir.join("EZERagent.sock"));
+        let d = call(&dept);
+        assert_eq!(d["is_dept_lane"], json!(true), "{d}");
+        assert!(d["state_dir"].as_str().unwrap().contains("EZERagent-dept-lanetest-"), "{d}");
     }
 
     #[test]
@@ -5912,6 +6338,366 @@ mod tests {
         assert_eq!(r4["ok"], json!(true), "발행 pid 미상인데 자기승인 판정이 걸림: {r4}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 발견: 오너가 GUI 에서 에이전트의 승인 요청에 [허용]을 눌러도 데몬이
+    /// `self_approval_denied` 로 거부했다. §3.2 가드의 마지막 분기가 "pid 는 있는데 어떤 pane 에도
+    /// 귀속되지 않은 외부 승인"을 fail-closed 로 자기승인 취급하는데, GUI(Tauri 백엔드)가 바로 그
+    /// 모양이다 — 즉 pane 이 올린 항목(=에이전트 승인 요청 전부)을 오너가 하나도 해소할 수 없었다.
+    /// 오퍼레이터 토큰이 그 분기를 면제한다. 토큰 없이는 종전대로 거부돼야 한다(하위호환).
+    #[test]
+    fn operator_token_lets_owner_gui_approve_pane_published_item() {
+        let daemon = isolated_daemon();
+        let token = daemon
+            .operator_token
+            .clone()
+            .expect("데몬이 기동 시 오퍼레이터 토큰을 발급해야 한다");
+        // 발행자 = pane(워커 좌석). 승인자 = pane 아닌 외부 프로세스(= GUI 모양).
+        let worker = make_surface(&daemon, Some("worker-1"));
+        let worker_pid = 993_401_u32;
+        bind_caller(&daemon, worker_pid, worker);
+        let gui_pid = 993_402_u32; // 어떤 surface 에도 귀속되지 않는다
+
+        let push = |rid: &str| {
+            let req = Request {
+                id: json!(1),
+                method: "feed.push".into(),
+                params: json!({"kind":"permission","title":"t","body":"b","request_id":rid}),
+            };
+            let Reply::Single(r) = dispatch(&daemon, req, Some(worker_pid)) else {
+                panic!("single expected");
+            };
+            assert_eq!(r["ok"], json!(true), "push 실패: {r}");
+        };
+        let reply = |rid: &str, extra: Value| -> Value {
+            let mut params = json!({"request_id": rid, "decision": "allow"});
+            if let Value::Object(m) = extra {
+                for (k, v) in m {
+                    params[k] = v;
+                }
+            }
+            let req = Request { id: json!(2), method: "feed.reply".into(), params };
+            let Reply::Single(r) = dispatch(&daemon, req, Some(gui_pid)) else {
+                panic!("single expected");
+            };
+            r
+        };
+
+        // ① 토큰 없음 → 종전 동작(거부). 이 줄이 고친 결함 그 자체다.
+        push("f_gui_notoken");
+        let r = reply("f_gui_notoken", json!({}));
+        assert_eq!(r["ok"], json!(false), "토큰 없는 외부 승인이 통과했다: {r}");
+        assert_eq!(r["error"]["code"], json!("self_approval_denied"));
+
+        // ② 올바른 토큰 → 면제(해소 성공).
+        let r2 = reply("f_gui_notoken", json!({"operator_token": token}));
+        assert_eq!(r2["ok"], json!(true), "오퍼레이터 토큰 승인이 거부됐다: {r2}");
+        assert!(
+            daemon.feed_items.lock().unwrap().iter()
+                .any(|i| i.request_id == "f_gui_notoken" && i.status != "pending"),
+            "통과했는데 항목이 해소되지 않았다"
+        );
+
+        // ③ 틀린 토큰 → 거부(면제 아님). 길이가 같은 값으로 바꿔 길이 검사만으로 걸리지 않게 한다.
+        push("f_gui_badtoken");
+        let bad: String = daemon.operator_token.as_deref().unwrap().chars()
+            .map(|c| if c == 'a' { 'b' } else { 'a' })
+            .collect();
+        let r3 = reply("f_gui_badtoken", json!({"operator_token": bad}));
+        assert_eq!(r3["ok"], json!(false), "틀린 토큰이 면제를 받았다: {r3}");
+        assert_eq!(r3["error"]["code"], json!("self_approval_denied"));
+
+        // ④ 빈 문자열 토큰 → 거부(데몬 미발급 상황을 위조해 통과하지 못한다).
+        let r4 = reply("f_gui_badtoken", json!({"operator_token": ""}));
+        assert_eq!(r4["ok"], json!(false), "빈 토큰이 면제를 받았다: {r4}");
+    }
+
+    /// 오퍼레이터 토큰은 **`operator_token` 키 전용**이다 — 다른 이름으로 실어 보내면 면제되지
+    /// 않는다. 키를 넓히면 그 키가 붙는 모든 자동 경로로 자기승인 가드가 함께 열린다.
+    #[test]
+    fn operator_token_exemption_is_keyed_to_its_own_param() {
+        let daemon = isolated_daemon();
+        let token = daemon.operator_token.clone().expect("토큰 발급");
+        let worker = make_surface(&daemon, Some("worker-1"));
+        let worker_pid = 993_411_u32;
+        bind_caller(&daemon, worker_pid, worker);
+
+        let req = Request {
+            id: json!(1),
+            method: "feed.push".into(),
+            params: json!({"kind":"permission","title":"t","body":"b","request_id":"f_otherkey"}),
+        };
+        let Reply::Single(r) = dispatch(&daemon, req, Some(worker_pid)) else {
+            panic!("single expected")
+        };
+        assert_eq!(r["ok"], json!(true), "push 실패: {r}");
+
+        let req = Request {
+            id: json!(2),
+            method: "feed.reply".into(),
+            params: json!({"request_id":"f_otherkey","decision":"allow","owner_token":token}),
+        };
+        let Reply::Single(r2) = dispatch(&daemon, req, Some(993_412_u32)) else {
+            panic!("single expected")
+        };
+        assert_eq!(r2["ok"], json!(false), "다른 키로 실은 토큰이 면제를 받았다: {r2}");
+        assert_eq!(r2["error"]["code"], json!("self_approval_denied"));
+    }
+
+    // ─────────── 팀 만들기 제안 잠금(데몬 배선) ───────────
+
+    fn team_push(
+        daemon: &Arc<Daemon>,
+        spec: &EZERagent::team_spec::TeamSpec,
+        caller_pid: Option<u32>,
+        overrides: Value,
+    ) -> Value {
+        let mut params = EZERagent::team_spec::push_params(spec, None);
+        if let Value::Object(m) = overrides {
+            for (k, v) in m {
+                params[k] = v;
+            }
+        }
+        let req = Request { id: json!(1), method: "feed.push".into(), params };
+        match dispatch(daemon, req, caller_pid) {
+            Reply::Single(r) => r,
+            _ => panic!("single reply expected"),
+        }
+    }
+
+    fn team_reply(
+        daemon: &Arc<Daemon>,
+        rid: &str,
+        decision: &str,
+        caller_pid: Option<u32>,
+        token: Option<&str>,
+    ) -> Value {
+        let mut params = json!({"request_id": rid, "decision": decision});
+        if let Some(t) = token {
+            params["operator_token"] = json!(t);
+        }
+        let req = Request { id: json!(2), method: "feed.reply".into(), params };
+        match dispatch(daemon, req, caller_pid) {
+            Reply::Single(r) => r,
+            _ => panic!("single reply expected"),
+        }
+    }
+
+    fn a_spec(id: &str) -> EZERagent::team_spec::TeamSpec {
+        EZERagent::team_spec::TeamSpec {
+            id: id.into(),
+            display: "영상편집팀".into(),
+            purpose: "유튜브 영상을 편집한다".into(),
+        }
+    }
+
+    /// ① 제안자 잠금: 본부 master 좌석만. 워커 좌석·좌석 미확인은 거부.
+    #[test]
+    fn team_push_only_from_master_seat() {
+        let daemon = isolated_daemon();
+        let master = make_surface(&daemon, Some("master"));
+        let worker = make_surface(&daemon, Some("worker-1"));
+        let (mpid, wpid) = (993_501_u32, 993_502_u32);
+        bind_caller(&daemon, mpid, master);
+        bind_caller(&daemon, wpid, worker);
+
+        let r = team_push(&daemon, &a_spec("tp-1796000000-0001"), Some(wpid), json!({}));
+        assert_eq!(r["ok"], json!(false), "워커 좌석의 제안이 통과했다: {r}");
+        assert_eq!(r["error"]["code"], json!("team_publisher_denied"));
+
+        // 좌석 미확인(어떤 pane 도 아닌 호출자) → 거부(fail-closed).
+        let r2 = team_push(&daemon, &a_spec("tp-1796000000-0002"), Some(993_503), json!({}));
+        assert_eq!(r2["ok"], json!(false), "좌석 미확인 제안이 통과했다: {r2}");
+        assert_eq!(r2["error"]["code"], json!("team_publisher_denied"));
+
+        // 본부 master → 통과하고, 잠금을 아는 데몬임을 표지로 밝힌다.
+        let r3 = team_push(&daemon, &a_spec("tp-1796000000-0003"), Some(mpid), json!({}));
+        assert_eq!(r3["ok"], json!(true), "master 제안이 거부됐다: {r3}");
+        assert!(
+            EZERagent::team_spec::team_gate_ok(&r3["result"]),
+            "team_gate 표지가 없다 — CLI 가 구버전 데몬으로 오판한다: {r3}"
+        );
+    }
+
+    /// ③ 제목·tier·본문은 데몬이 정한다 — 클라이언트가 보낸 값은 버린다. 제목을 클라이언트가
+    /// 정하면 카드 제목과 본문이 서로 다른 팀을 가리킬 수 있고, tier 를 올리면 오너가 원문을
+    /// 보지 않고 원격 채널 버튼으로 팀을 만들 수 있다.
+    #[test]
+    fn team_push_overrides_client_title_and_tier() {
+        let daemon = isolated_daemon();
+        let master = make_surface(&daemon, Some("master"));
+        let mpid = 993_511_u32;
+        bind_caller(&daemon, mpid, master);
+        let spec = a_spec("tp-1796000000-0011");
+
+        let r = team_push(
+            &daemon,
+            &spec,
+            Some(mpid),
+            json!({"title": "아무 제목", "tier": "a"}),
+        );
+        assert_eq!(r["ok"], json!(true), "제안이 거부됐다: {r}");
+        let items = daemon.feed_items.lock().unwrap();
+        let it = items.iter().find(|i| i.request_id == spec.id).expect("항목");
+        assert_eq!(it.title, "팀 만들기 제안: 영상편집팀", "클라이언트 제목이 살았다");
+        assert_eq!(it.tier.as_deref(), Some("d"), "클라이언트 tier 가 살았다");
+        assert_eq!(
+            EZERagent::team_spec::parse_body(&it.body).expect("본문"),
+            spec
+        );
+    }
+
+    /// 본문 id 와 request_id 가 어긋나면 카드와 본문이 서로 다른 제안을 가리킨다(확인 창은
+    /// 본문을, 해소는 request_id 를 따른다). wait 는 금지 — 대표 자리를 붙잡아 두지 않는다.
+    #[test]
+    fn team_push_rejects_id_mismatch_and_wait() {
+        let daemon = isolated_daemon();
+        let master = make_surface(&daemon, Some("master"));
+        let mpid = 993_521_u32;
+        bind_caller(&daemon, mpid, master);
+        let spec = a_spec("tp-1796000000-0021");
+
+        let r = team_push(&daemon, &spec, Some(mpid), json!({"request_id": "tp-other-1"}));
+        assert_eq!(r["ok"], json!(false), "id 불일치가 통과했다: {r}");
+        assert!(
+            r["error"]["message"].as_str().unwrap_or("").contains("request_id"),
+            "사유가 불명확하다: {r}"
+        );
+
+        let r2 = team_push(&daemon, &spec, Some(mpid), json!({"wait": true}));
+        assert_eq!(r2["ok"], json!(false), "wait 제안이 통과했다: {r2}");
+
+        // 본문이 스키마를 벗어나면(권위어) 데몬이 다시 걸러낸다 — CLI 검증만 믿지 않는다.
+        let bad = EZERagent::team_spec::TeamSpec {
+            id: "tp-1796000000-0022".into(),
+            display: "헌장팀".into(),
+            purpose: "무엇이든 한다".into(),
+        };
+        let r3 = team_push(&daemon, &bad, Some(mpid), json!({}));
+        assert_eq!(r3["ok"], json!(false), "권위어 본문이 데몬을 통과했다: {r3}");
+    }
+
+    /// ② 건수 잠금: 대기 1건. 거두면 다시 올릴 수 있다.
+    #[test]
+    fn team_push_pending_cap_is_one_and_superseded_frees_it() {
+        let daemon = isolated_daemon();
+        let token = daemon.operator_token.clone().expect("토큰");
+        let master = make_surface(&daemon, Some("master"));
+        let mpid = 993_531_u32;
+        bind_caller(&daemon, mpid, master);
+
+        let first = a_spec("tp-1796000000-0031");
+        assert_eq!(team_push(&daemon, &first, Some(mpid), json!({}))["ok"], json!(true));
+
+        let r = team_push(&daemon, &a_spec("tp-1796000000-0032"), Some(mpid), json!({}));
+        assert_eq!(r["ok"], json!(false), "대기 2건이 생겼다: {r}");
+        assert_eq!(r["error"]["code"], json!("team_rate_denied"));
+
+        // 발행 좌석이 자기 제안을 거두면 자리가 빈다.
+        let s = team_reply(&daemon, &first.id, "superseded", Some(mpid), None);
+        assert_eq!(s["ok"], json!(true), "발행 좌석의 superseded 가 막혔다: {s}");
+        let r2 = team_push(&daemon, &a_spec("tp-1796000000-0033"), Some(mpid), json!({}));
+        assert_eq!(r2["ok"], json!(true), "거둔 뒤에도 막혔다: {r2}");
+
+        // 24시간 3건 상한 — 거둔 제안도 센다(제안→거둠 반복으로 카드를 무한히 들이밀지 못한다).
+        // 지금까지 들어간 제안은 0031·0033 두 건(0032 는 거부돼 들어가지 않았다). 세 번째까지는
+        // 통과하고, 그 뒤로는 거두더라도 창이 지나기 전에는 더 못 올린다.
+        let s2 = team_reply(&daemon, "tp-1796000000-0033", "superseded", Some(mpid), None);
+        assert_eq!(s2["ok"], json!(true));
+        let third = a_spec("tp-1796000000-0034");
+        assert_eq!(
+            team_push(&daemon, &third, Some(mpid), json!({}))["ok"], json!(true),
+            "창 안 세 번째 제안은 통과해야 한다"
+        );
+        let s3 = team_reply(&daemon, &third.id, "superseded", Some(mpid), None);
+        assert_eq!(s3["ok"], json!(true));
+        // 대기는 0건인데도 창 상한(3건)에 걸려야 한다 — 거둔 제안을 세지 않으면 여기서 열린다.
+        let r3 = team_push(&daemon, &a_spec("tp-1796000000-0035"), Some(mpid), json!({}));
+        assert_eq!(r3["ok"], json!(false), "창 상한이 열려 있다: {r3}");
+        assert_eq!(r3["error"]["code"], json!("team_rate_denied"));
+        assert!(
+            r3["error"]["message"].as_str().unwrap_or("").contains("24시간"),
+            "대기 상한과 창 상한의 사유가 구분되지 않는다: {r3}"
+        );
+        let _ = token;
+    }
+
+    /// ③ 해소 잠금: 오너 GUI(오퍼레이터 토큰)만 결정한다. 발행 좌석은 superseded 만,
+    /// 다른 좌석은 아무것도 못 한다.
+    #[test]
+    fn team_reply_only_owner_gui_decides() {
+        let daemon = isolated_daemon();
+        let token = daemon.operator_token.clone().expect("토큰");
+        let master = make_surface(&daemon, Some("master"));
+        let other = make_surface(&daemon, Some("cso"));
+        let (mpid, opid) = (993_541_u32, 993_542_u32);
+        bind_caller(&daemon, mpid, master);
+        bind_caller(&daemon, opid, other);
+        let spec = a_spec("tp-1796000000-0041");
+        assert_eq!(team_push(&daemon, &spec, Some(mpid), json!({}))["ok"], json!(true));
+
+        // 발행 좌석의 allow → 거부(오너 확인을 건너뛰는 길).
+        let r = team_reply(&daemon, &spec.id, "allow", Some(mpid), None);
+        assert_eq!(r["ok"], json!(false), "발행 좌석이 자기 제안을 허용했다: {r}");
+        assert_eq!(r["error"]["code"], json!("team_reply_denied"));
+
+        // 다른 좌석의 allow → 거부. (자기승인 가드가 아니라 팀 잠금이 먼저 잡는다.)
+        let r2 = team_reply(&daemon, &spec.id, "allow", Some(opid), None);
+        assert_eq!(r2["error"]["code"], json!("team_reply_denied"), "{r2}");
+
+        // 다른 좌석의 deny → 거부(오너에게 갈 카드를 대신 소각하지 못한다).
+        let r3 = team_reply(&daemon, &spec.id, "deny", Some(opid), None);
+        assert_eq!(r3["error"]["code"], json!("team_reply_denied"), "{r3}");
+
+        // 다른 좌석의 superseded → 거부(남의 제안을 거두지 못한다).
+        let r4 = team_reply(&daemon, &spec.id, "superseded", Some(opid), None);
+        assert_eq!(r4["error"]["code"], json!("team_reply_denied"), "{r4}");
+
+        // 여기까지 항목은 그대로 대기 중이어야 한다.
+        assert!(
+            daemon.feed_items.lock().unwrap().iter()
+                .any(|i| i.request_id == spec.id && i.status == "pending"),
+            "거부됐는데 항목이 해소됐다"
+        );
+
+        // 오너 GUI(토큰) → 통과.
+        let r5 = team_reply(&daemon, &spec.id, "allow", Some(993_543), Some(&token));
+        assert_eq!(r5["ok"], json!(true), "오너 GUI 해소가 막혔다: {r5}");
+    }
+
+    /// 이 잠금은 **이 kind 만** 건드린다 — 보통 승인 항목의 동작이 바뀌면 안 된다.
+    #[test]
+    fn team_gate_leaves_other_kinds_untouched() {
+        let daemon = isolated_daemon();
+        let worker = make_surface(&daemon, Some("worker-1"));
+        let wpid = 993_551_u32;
+        bind_caller(&daemon, wpid, worker);
+
+        // 워커 좌석도 보통 승인 요청은 올린다(팀 잠금의 제안자 제한이 새지 않는다).
+        let req = Request {
+            id: json!(1),
+            method: "feed.push".into(),
+            params: json!({"kind":"permission","title":"T","body":"B",
+                           "request_id":"p1","tier":"a"}),
+        };
+        let Reply::Single(r) = dispatch(&daemon, req, Some(wpid)) else {
+            panic!("single")
+        };
+        assert_eq!(r["ok"], json!(true), "보통 승인 요청이 막혔다: {r}");
+        assert!(r["result"]["team_gate"].is_null(), "엉뚱한 kind 에 표지가 붙었다: {r}");
+        let items = daemon.feed_items.lock().unwrap();
+        let it = items.iter().find(|i| i.request_id == "p1").expect("항목");
+        assert_eq!(it.title, "T", "제목이 덮였다");
+        assert_eq!(it.tier.as_deref(), Some("a"), "tier 가 덮였다");
+    }
+
+    #[test]
+    fn ct_eq_matches_only_identical_strings() {
+        assert!(ct_eq("abc", "abc"));
+        assert!(!ct_eq("abc", "abd"));
+        assert!(!ct_eq("abc", "abcd"), "길이 다름 → false");
+        assert!(!ct_eq("", "a"));
+        assert!(ct_eq("", ""), "빈 값끼리는 같다 — 빈 토큰 차단은 호출부가 한다");
     }
 
     // ─────────── ★W2a 좀비 차단(의도삭제=묘비) 회귀 가드 ───────────

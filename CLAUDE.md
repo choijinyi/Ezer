@@ -39,6 +39,13 @@ EZERagent status --json                               # 전 노드 1콜 스냅�
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_report.py"   # 진행% 결정론 산출 (5분 주기 주인님 보고)
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_route.py" --request "<요청>"  # 3단 사고 라우팅 (slow>deliberate>fast)
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_memory.py" add --type <t> --name <slug> --desc "..." --body "..."  # 장기기억 증류 (원자적·색인 동기 — MEMORY.md 손편집 금지)
+python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_prereg.py" seal <record.json>   # 사전등록 — 성공 기준을 일 시작 전에 봉인(재봉인 거부·사슬 검증). 끝난 뒤 기준을 고치는 길을 막는다
+python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_evidence.py" generate --files <근거...> --out <m.json>   # 근거 매니페스트 — 인용 파일의 존재·SHA-256 봉인(check 로 뒤에 대조·fail-closed)
+python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_factcheck.py" check <보고서.md> --manifest <m.json>   # 주장 팩트체크 게이트 — [주장|판정|근거] 표. 근거 없는 통과·남은 미통과 차단(0 통과 2 차단 3 불완결)
+python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_waiver.py" issue --rule <규칙> --reason "..." --approver <master|owner> --expiry <YYYY-MM-DD> --remediation "..."   # 만료형 예외 — 게이트를 조용히 끄지 말고 기록으로(최대 30일·고위험은 owner·check 로 유효성 조회)
+python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_decision.py" validate --file <DECISION.txt> --record   # 사람의 결정을 추측 없이 받아 적기 — [DECISION]…[/DECISION] 블록. 빈 칸은 채우지 않고 보고(exit 2)·check-transcript 로 문서 전사를 원문과 대조
+python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_overseer.py" ledger --tail 5   # 감독 점검기 — 데몬이 10분마다 좌석을 기록만 보고 판정(멈춤·거짓 보고). 발견은 `[감독 …]` 한 줄로 대표에게, 대표 건은 한 단계 위로. show --finding <번호> 로 증거
+EZERagent launch-agent --role overseer --agent claude   # 감독관 좌석(선택 — 의무 노드 아님·Haiku 고정·보기 전용). 코드가 정하지 못한 관찰(행)을 읽고 등급만 적는다
 EZERagent feed push --wait --title "..." --body "..." # 승인 요청 (0=allow 2=deny 3=timeout)
 EZERagent events --reconnect                          # push 구독 (폴링 금지)
 EZERagent run --scoped -- <서버명령>                  # 서버는 반드시 scoped로 (생명주기 강제 종료)

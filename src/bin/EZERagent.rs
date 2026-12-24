@@ -255,6 +255,28 @@ enum Command {
         #[arg(long)]
         reap: bool,
     },
+    /// 말로 팀 만들기(본부 대표 전용) — 오너와 정한 팀 이름·하는 일을 '팀 만들기 제안' 1건으로
+    /// 올린다. 만들기는 오너가 앱의 확인 창에서 원문을 보고 [만들기]를 누를 때만 일어난다
+    /// (제안자·건수·해소 권한은 데몬이 잠근다 — 사고 방지 층).
+    #[command(name = "team-propose")]
+    TeamPropose {
+        /// 팀 이름(표시명 · 40자 이내 · 한글 가능)
+        #[arg(long)]
+        name: String,
+        /// 하는 일(2000자 이내 · 오너와 정한 문장 그대로)
+        #[arg(long, conflicts_with = "purpose_file")]
+        purpose: Option<String>,
+        /// 하는 일을 적은 UTF-8 파일(긴 문장·여러 줄은 이쪽을 쓴다)
+        #[arg(long)]
+        purpose_file: Option<std::path::PathBuf>,
+    },
+    /// 남의 **죽은** 좌석을 grace 없이 즉시 회수한다(master·cso 전용).
+    /// close-surface는 자기 좌석만 닫을 수 있고, 데몬의 자동 회수는 역할 좌석에 60초 grace를 둔다.
+    /// 그 사이 역할을 당장 넘겨야 할 때 쓰는 길. 살아있는 좌석은 거부된다(reap_denied).
+    #[command(name = "reap-surface")]
+    ReapSurface {
+        surface: String,
+    },
     /// ★W2/A-S3: 역할을 topology 묘비에 심는다(의도적 폐역). 데몬이 묘비 유일 작성자(단일 작성자 원칙).
     #[command(name = "tombstone")]
     Tombstone {
@@ -367,6 +389,74 @@ enum Command {
     },
     /// 커스터마이즈 병합 — 병합 대기 원장(.merge-pending.json)의 신버전(.new)·보존본(.user)을 검토·해소
     #[command(name = "pack-merge")]
+    /// 완전 초기화 — 연습·사용 흔적을 휴지통으로 **격리**하고 설치 직후 상태로 되돌린다.
+    /// 지우지 않고 옮기며, 복구 지도를 남겨 `--undo` 로 되돌릴 수 있다.
+    #[command(name = "factory-reset")]
+    FactoryReset {
+        /// 쓰기 0 미리보기 — 격리·보존 계획만 보여 주고 아무것도 바꾸지 않는다.
+        #[arg(long)]
+        plan: bool,
+        /// 확인 문구 입력 생략(스크립트용). 대화식에선 문구를 정확히 쳐야 한다.
+        #[arg(long)]
+        yes: bool,
+        /// 라이선스 파일도 격리한다(기본 보존 — 구매물).
+        #[arg(long)]
+        purge_license: bool,
+        /// 직접 만든 오버레이(~/.EZERagent/local)도 격리한다(기본 보존).
+        #[arg(long)]
+        purge_local: bool,
+        /// 되돌리기 — 격리 폴더의 복구 지도로 원위치 복원.
+        #[arg(long, value_name = "TRASH_DIR")]
+        undo: Option<String>,
+    },
+    /// 팩 상대경로의 소유권 등급(system|user|seed-once) 판정 — 스크립트·훅용 결정론 조회.
+    /// 어떤 파일이 업데이트에 덮일지(system), 영구 보존되는지(user), 부재 시에만 시드되는지
+    /// (seed-once)를 사람이 추측하지 않고 묻는 단일 창구다.
+    #[command(name = "pack-ownership")]
+    PackOwnership {
+        /// 팩 상대경로(예: bin/EZERagent_learn.py, soul.md)
+        rel: String,
+        /// 등급 문자열만 출력(스크립트 소비용)
+        #[arg(long)]
+        quiet: bool,
+    },
+    /// 직전 설치 보존본(<pack>.prev)에서 파일 단위 복원 — 업데이트 직후 "잃었다" 순간의 원커맨드 되돌리기.
+    #[command(name = "pack-rollback")]
+    PackRollback {
+        /// 복원할 팩 상대경로. 생략 시 .prev 와 현재 팩의 차이 목록 표시
+        #[arg(long)]
+        file: Option<String>,
+        /// 확인 프롬프트 없이 적용
+        #[arg(long)]
+        yes: bool,
+    },
+    /// 치유로 파킹된 내 수정본(<rel>.user)을 팩 제자리로 복권 — 사건 복구 원클릭.
+    #[command(name = "pack-adopt")]
+    PackAdopt {
+        /// 대상 팩 상대경로(생략 + --all 부재 = 복권 가능 목록 표시)
+        rel: Option<String>,
+        /// 원장의 healed 전 항목 순회 복권
+        #[arg(long)]
+        all: bool,
+        /// 원장 밖 명시 소스 경로에서 복원(<rel> 필수 동반)
+        #[arg(long)]
+        from: Option<String>,
+        /// 확인 프롬프트 없이 적용
+        #[arg(long)]
+        yes: bool,
+    },
+    /// 명시 치유 — 드리프트한 system 파일을 내장본으로 복원(사용자본 .user 보존 선행).
+    #[command(name = "pack-heal")]
+    PackHeal {
+        /// 대상 팩 상대경로
+        rel: String,
+        /// 확인 프롬프트 없이 적용
+        #[arg(long)]
+        yes: bool,
+        /// 그 파일이 **없을 때만** 내장본으로 되살린다. 있으면 내용과 무관하게 아무것도 하지 않고 0.
+        #[arg(long = "missing-only")]
+        missing_only: bool,
+    },
     PackMerge {
         /// 대상 팩 상대경로(예: soul.md, directives/MASTER_DIRECTIVE.md). 생략 시 대기 목록 표시
         #[arg(long)]
@@ -1873,6 +1963,16 @@ fn run(command: Command) -> i32 {
             return run_pack_update(from, manifest_url, dry_run);
         }
         Command::PackPlan { force } => return run_pack_plan(force),
+        Command::FactoryReset { plan, yes, purge_license, purge_local, undo } => {
+            return run_factory_reset(plan, yes, purge_license, purge_local, undo);
+        }
+        Command::TeamPropose { name, purpose, purpose_file } => {
+            return run_team_propose(&name, purpose, purpose_file);
+        }
+        Command::PackOwnership { rel, quiet } => return run_pack_ownership(&rel, quiet),
+        Command::PackRollback { file, yes } => return run_pack_rollback(file, yes),
+        Command::PackAdopt { rel, all, from, yes } => return run_pack_adopt(rel, all, from, yes),
+        Command::PackHeal { rel, yes, missing_only } => return run_pack_heal(&rel, yes, missing_only),
         Command::PackMerge { file, take_new, keep_mine, ai, to_local, yes } => {
             return run_pack_merge(file, take_new, keep_mine, ai, to_local, yes);
         }
@@ -1952,6 +2052,19 @@ fn run(command: Command) -> i32 {
                     println!("closed {} (descendants killed{})", surface,
                              if reap { ", reap" } else { "" });
                     let _ = r;
+                })
+            }),
+
+        Command::ReapSurface { surface } => parse_surface_ref(&surface)
+            .ok_or_else(|| format!("invalid surface ref: {surface}"))
+            .and_then(|sid| {
+                request("surface.reap", json!({"surface_id": sid})).map(|r| {
+                    let role = r["role"].as_str().unwrap_or("");
+                    if role.is_empty() {
+                        println!("reaped {surface}");
+                    } else {
+                        println!("reaped {surface} (역할 {role} 해제 — 이제 claim-role 가능)");
+                    }
                 })
             }),
 
@@ -4329,15 +4442,18 @@ fn compose_directive(role: &str) -> Result<String, String> {
         directive.push_str("\n\n■ RSI_LEARNING_DIRECTIVE.md (5번째 절대지침 — 학습 루프)\n");
         directive.push_str(&rsi);
     }
+    // 감독관 좌석은 자기 지침만 받는다: 운영 헌장·장기기억·스킬 색인은 '일하는 좌석'의 것이고,
+    // 부를 때마다 깨는 작은 모델 좌석에 싣기엔 길다. 안전핵 재선언(아래)은 그대로 붙는다.
+    let lean = role.starts_with("overseer");
     let soul_path = dir.join("soul.md");
-    if let Ok(soul) = std::fs::read_to_string(&soul_path) {
+    if let (false, Ok(soul)) = (lean, std::fs::read_to_string(&soul_path)) {
         directive.push_str("\n\n■ soul.md (운영 헌장)\n");
         directive.push_str(&soul);
     }
     // 장기메모리 색인 동봉 — 본문(1파일 1사실)은 필요 시 해당 파일을 읽어 점진 로드.
     // 헤더에 절대경로를 박는다: 노드가 본문 읽기·증류 쓰기 위치를 추론하지 않게(결정론).
     let memory_path = dir.join("memory/MEMORY.md");
-    if let Ok(memory) = std::fs::read_to_string(&memory_path) {
+    if let (false, Ok(memory)) = (lean, std::fs::read_to_string(&memory_path)) {
         directive.push_str(&format!(
             "\n\n■ 장기메모리 색인 ({} — 노드 공유 의미 기억 · 증류는 bin/EZERagent_memory.py add)\n",
             memory_path.display()
@@ -4374,7 +4490,7 @@ fn compose_directive(role: &str) -> Result<String, String> {
     for (name, desc) in scan_skills(&EZERagent::pack::local_dir().join("skills")) {
         skill_index.insert(name, (desc, true)); // 동명 → local 이 이긴다(shadowing)
     }
-    if !skill_index.is_empty() {
+    if !skill_index.is_empty() && !lean {
         directive.push_str("\n\n■ 보유 스킬 색인 (본문: `EZERagent skill show <name>`)\n");
         for (name, (desc, local)) in &skill_index {
             directive.push_str(&format!(
@@ -4584,6 +4700,32 @@ fn apply_config_dir_override(
 }
 
 /// launch-agent(새 surface)와 node-recover(기존 surface 재기동)가 공유한다.
+/// 감독관 좌석의 모델. 회차마다 깨어나는 좌석이라 비용이 곧 설계의 일부다 — 설정이 아니라 규칙이다.
+/// 점검기(EZERagent_overseer.py)가 좌석의 세션 기록에서 같은 모델군인지 다시 확인한다.
+const OVERSEER_MODEL: &str = "claude-haiku-5-5";
+
+/// 역할이 overseer* 이면 기동 명령에 모델을 못박는다. 그 외 역할은 명령을 그대로 돌려준다.
+/// 거부: claude 가 아닌 어댑터(모델을 지정할 방법이 다르다) · 어댑터 명령이 이미 모델을 지정함
+/// (두 번 지정되면 어느 쪽이 이기는지가 CLI 구현에 달린다 — 추측하지 않고 멈춘다).
+fn overseer_launch_cmd(role: &str, agent: &str, cmd: &str) -> Result<String, String> {
+    if !role.starts_with("overseer") {
+        return Ok(cmd.to_string());
+    }
+    if agent != "claude" {
+        return Err(format!(
+            "역할 {role} 은 claude 어댑터로만 뜬다(모델 {OVERSEER_MODEL} 고정) — \
+             `EZERagent launch-agent --role {role} --agent claude`"
+        ));
+    }
+    if cmd.split_whitespace().any(|w| w == "--model" || w.starts_with("--model=") || w == "-m") {
+        return Err(format!(
+            "agents.json 의 claude cmd 가 이미 모델을 지정한다 — 감독관 좌석의 모델({OVERSEER_MODEL})은 \
+             코드가 정한다. cmd 에서 모델 지정을 빼라."
+        ));
+    }
+    Ok(format!("{cmd} --model {OVERSEER_MODEL}"))
+}
+
 fn boot_agent_on_surface(
     sid: u64,
     role: &str,
@@ -4598,6 +4740,7 @@ fn boot_agent_on_surface(
     config_dir: Option<&str>,
 ) -> Result<(), String> {
     let mut cmd = spec["cmd"].as_str().ok_or("agent cmd missing")?.to_string();
+    cmd = overseer_launch_cmd(role, agent, &cmd)?;
     if resume {
         if let Some(arg) = spec["resume_arg"].as_str() {
             // T2-6 resume 어댑터: 대화 기억 복원 플래그 (예: claude --continue).
@@ -7139,6 +7282,493 @@ fn run_pack_plan(force: bool) -> i32 {
 ///   diff3/--ai 3-way 병합(base=.pristine 조상) · --to-local(healed system 파일을 오버레이로 이동).
 /// system(healed) 파일은 rel 로 되쓰기 금지 — 다음 기동 install 이 다시 치유(P0-4)하므로
 /// 지원 경로는 to-local(스킬 shadowing)뿐임을 명시한다.
+/// 완전 초기화 — 격리·미리보기·되돌리기.
+///
+/// 안전장치 넷을 둔다. ①`--plan` 쓰기 0 미리보기, ②정확한 확인 문구(y/N 한 글자 금지),
+/// ③데몬 가동 중 거부(열린 파일을 옮기면 상태가 찢어진다), ④삭제 대신 격리 + 복구 지도.
+/// `--purpose` 또는 `--purpose-file` 에서 '하는 일' 원문을 읽는다(정규화는 team_spec::build 가 한다).
+/// BOM 은 떼어 낸다 — 메모장에서 저장한 파일이 '보이지 않는 문자' 검증에 걸려 거부되는 것은
+/// 사람이 이해할 수 없는 거부다. 파일 경로를 쓸 수 있게 한 이유는 긴 문장·여러 줄을 셸 인자로
+/// 넘기면 따옴표·줄바꿈 처리에서 글자가 바뀔 수 있기 때문이다(보인 내용 = 만든 내용).
+fn read_purpose(
+    purpose: Option<String>,
+    purpose_file: Option<std::path::PathBuf>,
+) -> Result<String, String> {
+    match (purpose, purpose_file) {
+        (Some(p), None) => Ok(p),
+        (None, Some(f)) => {
+            let b = std::fs::read(&f)
+                .map_err(|e| format!("하는 일 파일을 읽지 못했다({}): {e}", f.display()))?;
+            let t = String::from_utf8(b)
+                .map_err(|_| format!("{} 이(가) UTF-8 텍스트가 아니다", f.display()))?;
+            Ok(t.trim_start_matches('\u{feff}').to_string())
+        }
+        _ => Err("--purpose 또는 --purpose-file 중 하나로 하는 일을 적어라".into()),
+    }
+}
+
+/// 말로 팀 만들기 — 제안 1건을 올린다. **만드는 것이 아니라 올리는 것**이다.
+///
+/// exit 0 = 제안 등록 · 2 = 입력 잘못 · 3 = 데몬이 거부(잠금에 걸렸다) · 4 = 데몬이 구버전이라
+/// 제안을 스스로 거뒀다.
+///
+/// ★구버전 데몬 처리가 이 함수의 핵심 분기다. 잠금을 모르는 데몬은 제안을 그냥 받아 두는데,
+/// 그 상태로 남겨 두면 아무 좌석이나 그것을 allow 로 해소할 수 있다(= 오너 확인 없는 팀 생성).
+/// 그래서 응답의 team_gate 표지가 없으면 **스스로 거둔다**. 발행 좌석의 superseded 는 구 데몬에서도
+/// 통과한다(그쪽 자기승인 가드는 allow 만 막으므로).
+fn run_team_propose(
+    name: &str,
+    purpose: Option<String>,
+    purpose_file: Option<std::path::PathBuf>,
+) -> i32 {
+    let raw = match read_purpose(purpose, purpose_file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let entropy = now.subsec_nanos() ^ std::process::id().rotate_left(16);
+    let id = EZERagent::team_spec::new_id(now.as_secs(), entropy);
+    let spec = match EZERagent::team_spec::build(&id, name, &raw) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    let sid = EZERagent::env_compat(ENV_SURFACE_ID).and_then(|s| parse_surface_ref(&s));
+    match request("feed.push", EZERagent::team_spec::push_params(&spec, sid)) {
+        Ok(r) if EZERagent::team_spec::team_gate_ok(&r) => {
+            println!("{}", spec.id);
+            println!("팀 만들기 제안 등록: '{}' ({})", spec.display, spec.id);
+            println!("다음: 오너에게 \"제어 센터 승인 탭의 '팀 만들기 제안' 카드에서 내용을 확인하고 [만들기]를 눌러 주세요\"라고 한 줄로 전한다.");
+            println!("기다리지 마라(대기 루프·재시도·재제안 금지) — 할 일을 계속한다. 오너가 다시 말을 걸면 `EZERagent feed list` 의 {} 줄로 확인한다(pending=대기 · decision=deny=오너가 만들지 않기로 함).", spec.id);
+            println!("고쳐 올리려면 먼저 `EZERagent feed reply {} {}` 로 이 제안을 거둔다.", spec.id, EZERagent::team_spec::SUPERSEDED);
+            0
+        }
+        Ok(_) => {
+            let _ = request(
+                "feed.reply",
+                json!({"request_id": spec.id, "decision": EZERagent::team_spec::SUPERSEDED}),
+            );
+            eprintln!(
+                "error: 이 데몬은 팀 제안 잠금을 모르는 구버전이다 — 제안({})을 거뒀다. 앱을 다시 시작해 데몬을 갱신한 뒤 다시 제안하라",
+                spec.id
+            );
+            4
+        }
+        Err(e) => {
+            eprintln!("error: 팀 만들기 제안이 거부됐다: {e}");
+            3
+        }
+    }
+}
+
+fn run_factory_reset(
+    plan_only: bool,
+    yes: bool,
+    purge_license: bool,
+    purge_local: bool,
+    undo: Option<String>,
+) -> i32 {
+    use EZERagent::factory_reset as fr;
+
+    if let Some(dir) = undo {
+        let dir = std::path::PathBuf::from(dir);
+        return match fr::undo(&dir) {
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+            Ok(rep) => {
+                for (from, to) in &rep.moved {
+                    println!("↩ {} → {}", from.display(), to.display());
+                }
+                for (p, why) in &rep.failed {
+                    println!("· 건너뜀 {} — {why}", p.display());
+                }
+                println!("\n{}건 복원 · {}건 건너뜀", rep.moved.len(), rep.failed.len());
+                0
+            }
+        };
+    }
+
+    let Some(roots) = fr::ResetRoots::live() else {
+        eprintln!("홈 디렉터리를 찾을 수 없어 초기화할 수 없습니다.");
+        return 1;
+    };
+    let opts = fr::ResetOptions { purge_license, purge_local };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let plan = fr::build_plan(&roots, &opts, now);
+
+    let q: Vec<_> = plan.quarantined().collect();
+    let k: Vec<_> = plan.kept().collect();
+    if q.is_empty() && k.is_empty() {
+        println!("초기화할 흔적이 없습니다 — 이미 설치 직후 상태입니다.");
+        return 0;
+    }
+    println!("격리 대상 {}건:", q.len());
+    for i in &q {
+        println!("  ✂ {}  — {}", i.path.display(), i.reason);
+    }
+    if !k.is_empty() {
+        println!("\n보존 {}건:", k.len());
+        for i in &k {
+            println!("  ○ {}  — {}", i.path.display(), i.reason);
+        }
+    }
+    println!("\n격리 위치: {}", plan.trash_dir.display());
+    println!("되돌리기: EZERagent factory-reset --undo {}", plan.trash_dir.display());
+
+    if plan_only {
+        println!("\n(--plan — 아무것도 바꾸지 않았습니다)");
+        return 0;
+    }
+
+    // ★가동 중 거부 — 데몬이 열고 있는 상태 파일을 옮기면 되돌려도 정합이 깨진다.
+    if connect_raw().is_ok() {
+        eprintln!(
+            "\n데몬이 가동 중입니다 — 초기화를 거부합니다.\n  \
+             먼저 완전히 종료하세요(앱 상단바 ⏻ 종료). 그 뒤 다시 실행하면 됩니다."
+        );
+        return 2;
+    }
+
+    if !yes {
+        use std::io::Write;
+        println!("\n이 동작은 위 전부를 휴지통으로 옮깁니다(삭제는 아닙니다).");
+        print!("계속하려면 정확히 '{}' 라고 입력하세요: ", fr::CONFIRM_PHRASE);
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        if fr::normalize_confirm_phrase(&line) != fr::CONFIRM_PHRASE {
+            println!("문구가 다릅니다 — 아무것도 바꾸지 않았습니다.");
+            return 1;
+        }
+    }
+
+    let rep = fr::execute_quarantine(&plan);
+    for (from, to) in &rep.moved {
+        println!("✂ {} → {}", from.display(), to.display());
+    }
+    for (p, why) in &rep.failed {
+        eprintln!("✗ {} — {why}", p.display());
+    }
+    println!(
+        "\n{}건 격리 · {}건 실패\n복구 지도: {}\n되돌리기: EZERagent factory-reset --undo {}",
+        rep.moved.len(),
+        rep.failed.len(),
+        rep.trash_dir.join("manifest.json").display(),
+        rep.trash_dir.display()
+    );
+    if rep.failed.is_empty() {
+        0
+    } else {
+        1
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 팩 복구 4종 (pack-ownership · pack-rollback · pack-adopt · pack-heal)
+//
+// 왜: 팩 업데이트는 이미 되돌릴 근거를 전부 남기고 있었다 — system 파일을 치유하기
+// 전에 사용자본을 `<rel>.user` 로 파킹하고(pack.rs decide_file_action), 교체 직전의
+// 팩 전체를 `<pack>.prev` 로 1세대 보존하며(pack_prev_dir), 마지막 vendor 원본을
+// `.pristine/` 에 미러한다. 그런데 **그 근거를 쓰는 명령이 없었다.** 사용자는 "업데이트가
+// 내 수정을 가져갔다"는 순간에 손으로 디렉터리를 뒤지는 수밖에 없었다. 이 넷이 그 창구다.
+//
+// pack-merge(기존)와의 분담: pack-merge 는 **업데이트가 만들어 둔 대기 항목**을 검토해
+// 해소한다(.new 채택/내 것 유지/3-way). 이 넷은 그 바깥의 복구 동사다 — 이미 지나간
+// 치유를 되돌리거나(adopt), 설치 전체를 한 세대 뒤로 돌리거나(rollback), 망가진 파일을
+// 내장본으로 되돌린다(heal). 겹치지 않는다.
+
+/// 팩 상대경로 안전 검증 — traversal·절대경로·빈 경로 거부. 복구 동사는 전부 사용자가 준
+/// 문자열로 팩 안의 파일을 지목하므로, 팩 밖을 건드리는 입력은 여기서 전부 막는다.
+fn pack_rel_ok(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel.starts_with('\\')
+        && !rel.contains("..")
+        && !rel.contains('\0')
+        && std::path::Path::new(rel).components().all(|c| {
+            matches!(c, std::path::Component::Normal(_))
+        })
+}
+
+/// 복구 동사 공용 확인 프롬프트. --yes 면 묻지 않는다.
+fn pack_confirm(yes: bool, prompt: &str) -> bool {
+    if yes {
+        return true;
+    }
+    use std::io::Write;
+    print!("{prompt} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    matches!(line.trim(), "y" | "Y" | "yes")
+}
+
+/// 소유권 등급 조회 — pack.rs 의 ownership() 단일 SOT 를 그대로 노출한다(판정 중복 금지).
+fn run_pack_ownership(rel: &str, quiet: bool) -> i32 {
+    if !pack_rel_ok(rel) {
+        eprintln!("잘못된 팩 상대경로: {rel:?}");
+        return 2;
+    }
+    let grade = match EZERagent::pack::ownership(rel) {
+        EZERagent::pack::Ownership::System => "system",
+        EZERagent::pack::Ownership::User => "user",
+        EZERagent::pack::Ownership::SeedOnce => "seed-once",
+    };
+    if quiet {
+        println!("{grade}");
+        return 0;
+    }
+    let why = match grade {
+        "system" => "임베드가 진실 — 업데이트가 덮어쓴다(수정본은 치유 전 .user 로 보존).",
+        "user" => "사용자 주권 — 업데이트가 덮지 않는다(신버전은 .new 로 병치).",
+        _ => "런타임 상태 — 부재 시에만 시드되고, 존재하면 force 여도 건드리지 않는다.",
+    };
+    println!("{rel}: {grade}\n  {why}");
+    0
+}
+
+/// `<pack>.prev` 에서 파일 단위 복원. file 생략 시 .prev 와 현재 팩의 차이 목록.
+fn run_pack_rollback(file: Option<String>, yes: bool) -> i32 {
+    let dir = EZERagent::pack::pack_dir();
+    let prev = EZERagent::pack::pack_prev_dir(&dir);
+    if !prev.is_dir() {
+        eprintln!(
+            "보존본 없음: {} — .prev 는 업데이트가 팩을 교체할 때 1세대만 생긴다(첫 설치 직후엔 없다).",
+            prev.display()
+        );
+        return 1;
+    }
+    let Some(rel) = file else {
+        // 목록 모드 — .prev 기준으로 걸어 현재 팩과 내용이 다른 것만 보인다.
+        let mut diffs: Vec<String> = Vec::new();
+        let mut stack = vec![prev.clone()];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                let Ok(r) = p.strip_prefix(&prev) else { continue };
+                let rel = r.to_string_lossy().replace('\\', "/");
+                // 내부 장부(.pristine/.merge-pending)는 복구 대상이 아니다.
+                if rel.starts_with('.') {
+                    continue;
+                }
+                let old = std::fs::read(&p).unwrap_or_default();
+                let now = std::fs::read(dir.join(&rel)).unwrap_or_default();
+                if old != now {
+                    diffs.push(rel);
+                }
+            }
+        }
+        diffs.sort();
+        if diffs.is_empty() {
+            println!("직전 보존본과 현재 팩이 같습니다 — 되돌릴 것이 없습니다.");
+            return 0;
+        }
+        println!("직전 설치({}) 대비 달라진 파일 {}건:", prev.display(), diffs.len());
+        for r in &diffs {
+            println!("  {r}");
+        }
+        println!("\n→ EZERagent pack-rollback --file <경로>");
+        return 0;
+    };
+    if !pack_rel_ok(&rel) {
+        eprintln!("잘못된 팩 상대경로: {rel:?}");
+        return 2;
+    }
+    let src = prev.join(&rel);
+    let Ok(body) = std::fs::read(&src) else {
+        eprintln!("보존본에 없음: {rel} — `EZERagent pack-rollback` 로 목록 확인");
+        return 1;
+    };
+    if !pack_confirm(yes, &format!("'{rel}' 을 직전 설치 보존본으로 되돌릴까요(현재 내용 폐기)?")) {
+        return 0;
+    }
+    let target = dir.join(&rel);
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(e) = EZERagent::pack::write_atomic(&target, &body) {
+        eprintln!("쓰기 실패: {e}");
+        return 1;
+    }
+    println!("✅ {rel} ← 직전 설치 보존본으로 복원");
+    0
+}
+
+/// 치유로 파킹된 `<rel>.user` 를 팩 제자리로 복권.
+fn run_pack_adopt(rel: Option<String>, all: bool, from: Option<String>, yes: bool) -> i32 {
+    let dir = EZERagent::pack::pack_dir();
+    let mut pending = EZERagent::pack::load_merge_pending(&dir);
+    // 복권 가능 = 원장에 healed 로 남아 있고 .user 사이드카가 실재하는 항목.
+    let candidates: Vec<String> = pending
+        .iter()
+        .filter(|(r, e)| {
+            e.get("kind").and_then(|v| v.as_str()) == Some("healed")
+                && dir.join(format!("{r}.user")).is_file()
+        })
+        .map(|(r, _)| r.clone())
+        .collect();
+
+    if rel.is_none() && !all {
+        if candidates.is_empty() {
+            println!("복권할 수정본 없음 — 치유로 파킹된 .user 보존본이 없습니다.");
+            return 0;
+        }
+        println!("복권 가능 {}건:", candidates.len());
+        for r in &candidates {
+            println!("  {r}  ← {r}.user");
+        }
+        println!("\n→ EZERagent pack-adopt <경로>   (전부: --all)");
+        return 0;
+    }
+
+    let targets: Vec<String> = if all {
+        candidates.clone()
+    } else {
+        let r = rel.clone().unwrap_or_default();
+        if !pack_rel_ok(&r) {
+            eprintln!("잘못된 팩 상대경로: {r:?}");
+            return 2;
+        }
+        vec![r]
+    };
+    if all && from.is_some() {
+        eprintln!("--all 과 --from 은 함께 쓸 수 없습니다(소스가 하나인데 대상이 여럿).");
+        return 2;
+    }
+
+    let mut done = 0usize;
+    for r in targets {
+        // 소스: --from 명시 > 원장 파킹본.
+        let src = match &from {
+            Some(f) => std::path::PathBuf::from(f),
+            None => dir.join(format!("{r}.user")),
+        };
+        let Ok(body) = std::fs::read(&src) else {
+            eprintln!("소스 없음: {} — 건너뜀", src.display());
+            continue;
+        };
+        if !pack_confirm(yes, &format!("'{r}' 을 내 수정본으로 되돌릴까요(현재 팩 내용 폐기)?")) {
+            continue;
+        }
+        let target = dir.join(&r);
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = EZERagent::pack::write_atomic(&target, &body) {
+            eprintln!("쓰기 실패({r}): {e}");
+            continue;
+        }
+        // 원장 해소 + 파킹본 정리 — pack-merge 의 resolve 와 같은 계약.
+        if from.is_none() {
+            pending.remove(&r);
+            let _ = std::fs::remove_file(dir.join(format!("{r}.user")));
+        }
+        println!("✅ {r} ← 내 수정본 복권");
+        done += 1;
+    }
+    if from.is_none() {
+        EZERagent::pack::save_merge_pending(&dir, &pending);
+    }
+    if done == 0 {
+        return 1;
+    }
+    0
+}
+
+/// 드리프트한 system 파일을 내장본으로 복원. 사용자본은 덮기 전에 `.user` 로 보존한다.
+fn run_pack_heal(rel: &str, yes: bool, missing_only: bool) -> i32 {
+    if !pack_rel_ok(rel) {
+        eprintln!("잘못된 팩 상대경로: {rel:?}");
+        return 2;
+    }
+    let dir = EZERagent::pack::pack_dir();
+    let Some(embed) = EZERagent::pack::PACK_ALL
+        .iter()
+        .find(|(r, _)| *r == rel)
+        .map(|(_, c)| *c)
+    else {
+        eprintln!("내장 팩에 없는 경로: {rel} — 치유의 진실원천이 없습니다.");
+        return 1;
+    };
+    // ★user·seed-once 는 치유 대상이 아니다. 그 등급의 존재 이유가 '덮지 않는다'이므로,
+    //   명시 명령이라도 여기서 덮으면 소유권 계약이 무너진다(되돌릴 길은 pack-rollback).
+    let grade = EZERagent::pack::ownership(rel);
+    if grade != EZERagent::pack::Ownership::System {
+        eprintln!(
+            "{rel} 은 system 소유가 아닙니다({:?}) — 치유 대상이 아닙니다.\n  \
+             내장 신버전을 보시려면: EZERagent pack-merge --file {rel}",
+            grade
+        );
+        return 2;
+    }
+    let target = dir.join(rel);
+    if missing_only {
+        if target.exists() {
+            return 0; // 있으면 내용과 무관하게 무동작 — 계약대로 조용히 0.
+        }
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = EZERagent::pack::write_atomic(&target, embed.as_bytes()) {
+            eprintln!("쓰기 실패: {e}");
+            return 1;
+        }
+        println!("✅ {rel} ← 부재해서 내장본으로 되살림");
+        return 0;
+    }
+    let current = std::fs::read_to_string(&target).ok();
+    if current.as_deref() == Some(embed) {
+        println!("{rel} 은 이미 내장본과 같습니다 — 할 일 없음.");
+        return 0;
+    }
+    if !pack_confirm(yes, &format!("'{rel}' 을 내장본으로 되돌릴까요(현재 내용은 {rel}.user 로 보존)?")) {
+        return 0;
+    }
+    // 파괴 0: 덮기 전에 현재본을 파킹하고 원장에 남긴다(설치 경로의 치유와 같은 계약).
+    if let Some(cur) = current {
+        let parked = dir.join(format!("{rel}.user"));
+        if let Some(parent) = parked.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = EZERagent::pack::write_atomic(&parked, cur.as_bytes()) {
+            eprintln!("사용자본 보존 실패 — 치유를 중단합니다: {e}");
+            return 1;
+        }
+        let mut pending = EZERagent::pack::load_merge_pending(&dir);
+        pending.insert(
+            rel.to_string(),
+            serde_json::json!({ "kind": "healed", "side": format!("{rel}.user") }),
+        );
+        EZERagent::pack::save_merge_pending(&dir, &pending);
+    }
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(e) = EZERagent::pack::write_atomic(&target, embed.as_bytes()) {
+        eprintln!("쓰기 실패: {e}");
+        return 1;
+    }
+    println!("✅ {rel} ← 내장본으로 치유(이전 내용은 {rel}.user · 되돌리기: EZERagent pack-adopt {rel})");
+    0
+}
+
 fn run_pack_merge(
     file: Option<String>,
     take_new: bool,
@@ -8899,6 +9529,51 @@ mod tests {
         assert!(!reviewer.contains("RSI-BODY-MARKER"), "reviewer에 RSI 오주입(대상 아님)");
     }
 
+    /// `team-propose` 의 '하는 일' 입력부. 긴 문장은 파일로 받는다 — 셸 인자로 넘기면 따옴표·
+    /// 줄바꿈 처리에서 글자가 바뀔 수 있고, 그러면 오너가 확인 창에서 보는 글자가 달라진다.
+    #[test]
+    fn team_propose_reads_purpose_from_arg_or_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "EZERagent-purpose-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        assert_eq!(read_purpose(Some("편집한다".into()), None).unwrap(), "편집한다");
+
+        // 둘 다 없으면 안내와 함께 거부(clap 이 둘 다 주는 경우는 conflicts_with 가 막는다).
+        let e = read_purpose(None, None).unwrap_err();
+        assert!(e.contains("--purpose"), "안내가 부족하다: {e}");
+        assert!(read_purpose(Some("x".into()), Some(dir.join("a.txt"))).is_err(), "둘 다 지정");
+
+        // 없는 파일 → 경로를 적어 거부.
+        let missing = dir.join("none.txt");
+        let e2 = read_purpose(None, Some(missing.clone())).unwrap_err();
+        assert!(e2.contains(&missing.display().to_string()), "경로가 없다: {e2}");
+
+        // BOM 은 떼어 낸다 — 메모장 저장 파일이 '보이지 않는 문자' 검증에 걸리면 사람이
+        // 이해할 수 없는 거부가 된다.
+        let bom = dir.join("bom.txt");
+        std::fs::write(&bom, "\u{feff}편집한다\n자막도 단다\n").expect("write");
+        let got = read_purpose(None, Some(bom)).unwrap();
+        assert!(!got.starts_with('\u{feff}'), "BOM 이 남았다: {got:?}");
+        assert!(
+            EZERagent::team_spec::build("tp-1-1", "편집팀", &got).is_ok(),
+            "BOM 파일에서 읽은 내용이 검증을 통과하지 못했다"
+        );
+
+        // UTF-8 아님 → 거부(바이트를 그대로 제안에 싣지 않는다).
+        let bin = dir.join("bin.txt");
+        std::fs::write(&bin, [0xff, 0xfe, 0x00]).expect("write");
+        assert!(read_purpose(None, Some(bin)).is_err(), "비 UTF-8 파일이 통과했다");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// ★불변식 박제 (절대지침 앵커1-b): 탭 타이틀 = "{role}-{agent} · {워크플로우 폴더명}".
     /// 폴더를 알 수 없는 경계(루트·빈 문자열·None)는 역할-에이전트로 폴백.
     #[test]
@@ -9421,6 +10096,31 @@ mod tests {
     }
 
     /// 오버라이드 파일 부재 시 오버라이드/안전핵 블록 모두 미등장(회귀 0).
+    #[test]
+    fn overseer_launch_cmd_pins_model_only_for_overseer() {
+        let base = "claude --dangerously-skip-permissions";
+        // 다른 역할은 한 글자도 바뀌지 않는다.
+        for role in ["master", "worker", "worker-2", "cso", "reviewer-codex"] {
+            assert_eq!(overseer_launch_cmd(role, "claude", base).unwrap(), base, "role={role}");
+            assert_eq!(overseer_launch_cmd(role, "codex", "codex").unwrap(), "codex");
+        }
+        for role in ["overseer", "overseer-2"] {
+            assert_eq!(
+                overseer_launch_cmd(role, "claude", base).unwrap(),
+                format!("{base} --model {OVERSEER_MODEL}")
+            );
+            // claude 가 아닌 어댑터는 거부 — 큰 모델 좌석이 감독관 이름으로 뜨지 않는다.
+            for agent in ["codex", "gemini", "grok"] {
+                assert!(overseer_launch_cmd(role, agent, "x").is_err(), "{role}/{agent}");
+            }
+            // 어댑터 명령이 이미 모델을 지정하면 거부(어느 쪽이 이기는지 추측하지 않는다).
+            for cmd in ["claude --model opus", "claude --model=opus", "claude -m opus"] {
+                assert!(overseer_launch_cmd(role, "claude", cmd).is_err(), "{cmd}");
+            }
+        }
+        assert!(OVERSEER_MODEL.starts_with("claude-haiku"), "점검기의 모델군 확인(seat_model)과 어긋난다");
+    }
+
     #[test]
     fn compose_directive_no_override_is_noop() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

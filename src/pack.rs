@@ -345,7 +345,7 @@ pub(crate) fn is_seed_once(rel: &str) -> bool {
 /// 화이트리스트가 술어 2개(is_user_owned/is_seed_once)로 분산되면 교집합(이중 등급) 시 동작이
 /// 호출 순서에 숨는다 — 단일 match 가 배타 등급 하나만 반환하게 구조로 보장한다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Ownership {
+pub enum Ownership {
     /// 임베드 진실(기본값) — 불일치 시 강제 치유(P0-4)·비수정 자동 갱신·prune 대상.
     System,
     /// 사용자 주권(디렉티브·soul·CLAUDE·schedule) — 영구 보존, 임베드 신버전은 `.new` 병치.
@@ -357,7 +357,7 @@ pub(crate) enum Ownership {
 /// 소유권 분류 단일 SOT. 우선순위 **SeedOnce > User > System** — 상태 경로 밑에 user 패턴
 /// 이름이 오는 가상 케이스(예: memory/CLAUDE.md)에서 '상태 보존(불가침)'이 '병합 병치(.new)'보다
 /// 안전측이며, decide_file_action 의 기존 검사 순서(seed-once 조기 반환)와 동형이다.
-pub(crate) fn ownership(rel: &str) -> Ownership {
+pub fn ownership(rel: &str) -> Ownership {
     if rel.starts_with("memory/")
         || rel == "round/SESSION_STATE.md"
         || rel == "round/RECOVERY.md"
@@ -1402,6 +1402,9 @@ pub fn role_directive_path(role: &str) -> Option<PathBuf> {
         r if r.starts_with("worker") => "WORKER_DIRECTIVE.md",
         r if r.starts_with("cso") => "CSO_DIRECTIVE.md",
         r if r.starts_with("reviewer") => "REVIEWER_DIRECTIVE.md",
+        // 감독관 좌석은 자기 지침만 받는다 — 미지 역할의 WORKER 폴백으로 떨어지면
+        // 지켜보라고 띄운 좌석이 일을 하기 시작한다.
+        r if r.starts_with("overseer") => "OVERSEER_DIRECTIVE.md",
         _ => return None,
     };
     Some(pack_dir().join("directives").join(file))
@@ -1421,6 +1424,18 @@ mod tests {
     fn dir_file(role: &str) -> Option<String> {
         role_directive_path(role)
             .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn role_directive_overseer_has_its_own_file() {
+        for role in ["overseer", "overseer-2"] {
+            assert_eq!(dir_file(role).as_deref(), Some("OVERSEER_DIRECTIVE.md"), "role={role}");
+        }
+        // 지침 파일이 팩에 실제로 실려 있어야 한다 — 없으면 좌석 기동이 지침 없이 실패한다.
+        assert!(
+            PACK_ALL.iter().any(|(p, _)| *p == "directives/OVERSEER_DIRECTIVE.md"),
+            "OVERSEER_DIRECTIVE.md 가 팩에 임베드되지 않았다"
+        );
     }
 
     #[test]

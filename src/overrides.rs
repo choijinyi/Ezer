@@ -54,6 +54,7 @@ pub fn override_path(role: &str) -> PathBuf {
         r if r.starts_with("worker") => "worker",
         r if r.starts_with("cso") => "cso",
         r if r.starts_with("reviewer") => "reviewer",
+        r if r.starts_with("overseer") => "overseer", // 워커의 운영 노브를 감독관에게 입히지 않는다
         _ => "worker",
     };
     crate::pack::pack_dir().join("overrides").join(format!("{base}.json"))
@@ -220,6 +221,8 @@ mod tests {
         assert!(override_path("reviewer-gemini").ends_with("overrides/reviewer.json"));
         assert!(override_path("cso").ends_with("overrides/cso.json"));
         assert!(override_path("scan-bot").ends_with("overrides/worker.json"));
+        assert!(override_path("overseer").ends_with("overrides/overseer.json"));
+        assert!(override_path("overseer-2").ends_with("overrides/overseer.json"));
     }
 
     #[test]

@@ -787,6 +787,16 @@ pub struct Daemon {
     /// 실패하던 dept-4 결함을 좁게 연다 — surface.create 임의-cmd 자식·HUD bridge는 이 목록에
     /// 오르지 않으므로 면제 대상이 아니다. (pid, start_time)로 pid 재사용을 fail-closed 구분한다.
     pub restore_roots: Mutex<Vec<(u32, u64)>>,
+    /// ★오퍼레이터 토큰 — state_dir의 `operator.token`(unix 0600) 파일과 같은 값.
+    /// `feed.reply`가 이 값과 일치하는 `operator_token` 파라미터를 받으면 §3.2 자기승인 가드를
+    /// 면제한다. 데몬이 "발신 주체가 오퍼레이터(사람) GUI 세션이다"를 스스로 아는 **유일한
+    /// 근거**다 — GUI(Tauri 백엔드)는 어떤 surface에도 귀속되지 않아(caller_sid=None) 가드의
+    /// '미귀속 외부 승인' fail-closed 분기에 걸려, pane이 올린 항목을 하나도 허용할 수 없었다.
+    /// 토큰 발급·기록 실패 시 None = 면제 비활성(fail-closed). 붙이는 지점은 Tauri 백엔드
+    /// **한 곳**이며 공용 `EZERagent` CLI는 어떤 경로에서도 붙이지 않는다.
+    /// ★정직한 한계: 암호학적 방어가 아니다. 같은 UID 프로세스는 토큰 파일을 읽어 그대로 첨부할
+    /// 수 있다. 이 게이트가 닫는 것은 평시 정상 동작이 사람 입력을 사칭하는 경로다(M11 수준).
+    pub operator_token: Option<String>,
 }
 
 /// ★T6 RAII: auto-restore가 스폰한 phoenix restore 프로세스를 restore_roots에 등록하고, Drop에서
@@ -1016,45 +1026,47 @@ pub fn is_self_approval(
     false
 }
 
-/// Windows named pipe 경로(`\\.\pipe\<name>`)에서 `<name>` 슬러그를 추출한다(RC-13).
-/// 기본 데몬 `\\.\pipe\EZERagent` → `"EZERagent"`(호출자가 %LOCALAPPDATA%\EZERagent 루트로 매핑·기존 호환 유지),
-/// 부서 데몬 `\\.\pipe\EZERagent-dept-<n>` → `"EZERagent-dept-<n>"`(루트 하위 부서 고유 디렉토리).
-/// 순수 문자열 함수(전 OS 컴파일·mac서 테스트 가능). 역슬래시·슬래시 모두에서 마지막 컴포넌트를 취하고
-/// 파일시스템 안전 문자(영숫자·`-`·`_`)만 남긴다(부서명은 dept-N·카탈로그 키라 이미 안전 — 방어적 sanitize).
-// windows state_dir 전용 — mac에선 테스트만 사용(비-windows 비-test 빌드 dead_code 허용).
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn pipe_slug(socket_path: &std::path::Path) -> String {
-    let s = socket_path.to_string_lossy();
-    let last = s.rsplit(|c| c == '\\' || c == '/').next().unwrap_or("");
-    last.chars()
-        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
-        .collect()
-}
+/// 상태 디렉터리·파이프 슬러그의 정의처는 lib(`EZERagent::state_dir`·`EZERagent::pipe_slug`)
+/// **한 곳**이다 — `operator.token` 처럼 데몬이 쓰고 앱(Tauri)이 읽는 파일이 이 디렉터리에
+/// 놓이므로, 두 프로세스가 서로 다른 계산식을 들고 있으면 조용히 엇갈린다. 여기서는 기존
+/// 호출부(`crate::state::state_dir`)를 깨지 않도록 재수출만 한다.
+/// `pipe_slug` 는 이 크레이트에선 아래 슬러그 규약 핀(테스트)만 쓴다 — 본 코드 경로는 lib 의
+/// `state_dir` 안에 있다. 그 핀을 lib 쪽으로 옮기지 않고 여기 두는 이유는, 규약이 갈라지면
+/// 깨지는 곳이 부서 데몬의 상태 격리(이 파일)이기 때문이다.
+#[allow(unused_imports)]
+pub use EZERagent::{pipe_slug, state_dir};
 
 /// 영속 상태 디렉터리 — 소켓과 같은 곳 (unix). Windows는 LOCALAPPDATA 하위.
 /// RC-13: Windows에서 부서 데몬마다 pipe명 슬러그로 **고유 디렉토리**를 파생해 transcripts.db·feed.jsonl
 /// 격리를 보장한다(구: 모든 부서가 단일 %LOCALAPPDATA%\EZERagent 공유 → SQLite 락 경합·부서간 오염).
 /// 기본 데몬(`\\.\pipe\EZERagent`)은 %LOCALAPPDATA%\EZERagent 유지(호환 예외·마이그레이션 불요).
-pub fn state_dir(socket_path: &std::path::Path) -> PathBuf {
-    #[cfg(windows)]
+/// 오퍼레이터 토큰 파일 기록 — unix는 0600(소유자 전용)을 **생성·기존 파일 양쪽에** 강제한다.
+/// `mode()`는 생성 시에만 적용되므로 `set_permissions`로 한 번 더 조인다(이전 실행이 넓은 권한으로
+/// 남긴 파일도 함께 좁힌다). Windows는 %LOCALAPPDATA%(사용자 프로필 경계) 하위라 별도 ACL 없이
+/// 기록한다 — named pipe owner-only DACL과 같은 단일-사용자 신뢰경계다.
+fn write_operator_token(path: &std::path::Path, token: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
     {
-        let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-        let root = PathBuf::from(base).join("EZERagent");
-        let slug = pipe_slug(socket_path);
-        if slug.is_empty() || slug == "EZERagent" {
-            root // 기본 데몬 — 기존 경로 유지(호환)
-        } else {
-            root.join(slug) // 부서 데몬 — 슬러그별 격리 디렉토리
-        }
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(token.as_bytes())?;
+        f.sync_all()?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
     }
-    #[cfg(not(windows))]
+    #[cfg(not(unix))]
     {
-        socket_path
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."))
+        let mut f = std::fs::File::create(path)?;
+        f.write_all(token.as_bytes())?;
+        f.sync_all()
     }
 }
+
 
 /// 데몬과 같은 디렉터리에 놓인 형제 `EZERagent` CLI 경로.
 /// Windows에서는 실행파일명이 `EZERagent.exe`이므로 플랫폼별 확장자를 붙인다
@@ -1195,6 +1207,23 @@ impl Daemon {
         let analytics_conn = crate::analytics::open(&socket_path);
         // C0: 채널 계층 DB(channels.db)도 move 전에 연다. 무결 필수 — open 실패 시 None(모듈 비활성).
         let channels_conn = crate::channels::open(&socket_path);
+        let operator_token_issued = match crate::channels::random_token_hex() {
+            Ok(tok) => match write_operator_token(&dir.join("operator.token"), &tok) {
+                Ok(()) => Some(tok),
+                Err(e) => {
+                    eprintln!(
+                        "[EZERagentd] operator.token 기록 실패(GUI 오퍼레이터 승인 면제 비활성): {e}"
+                    );
+                    None
+                }
+            },
+            Err(e) => {
+                eprintln!(
+                    "[EZERagentd] 오퍼레이터 토큰 발급 실패(GUI 오퍼레이터 승인 면제 비활성): {e}"
+                );
+                None
+            }
+        };
         let daemon = Arc::new(Daemon {
             surfaces: Mutex::new(HashMap::new()),
             // 영속 트랜스크립트(transcripts.db)의 최대 id 이후부터 발급 — 재시작 시
@@ -1243,6 +1272,10 @@ impl Daemon {
             channels: Mutex::new(channels_conn),
             parser_panics_total: AtomicU64::new(0),
             restore_roots: Mutex::new(Vec::new()),
+            // ★오퍼레이터 토큰 발급 — 소켓 listen 전(new 내부)에 기동마다 재발급·덮어쓰기해
+            // 파일=메모리 정합을 데몬 재시작에도 유지한다. GUI(Tauri)는 이 파일을 매 호출
+            // 신선 재독해 feed.reply에 첨부한다. 실패는 비치명(로그만) — 부트체인 차단 금지.
+            operator_token: operator_token_issued,
         });
         // 재시작에도 오늘 소비/비용/모델믹스/스파크라인 보존 — 최근 12h usage_records 리플레이.
         crate::analytics::seed_consumption(&daemon);
@@ -2449,6 +2482,45 @@ mod tests {
         let p = mac_runtime_lc_prefix().expect("~/.local/bin 추가로 dirs가 비지 않음");
         assert!(p.contains("/.local/bin"), "~/.local/bin 재선두주입: {p}");
         assert!(p.ends_with(":\"$PATH\"; "), "말미 $PATH 확장 보존: {p}");
+    }
+
+    /// 오퍼레이터 토큰은 기동마다 state_dir 에 발급되고, 파일=메모리 값이 같아야 한다
+    /// (GUI 가 파일을 읽어 첨부한 값을 데몬이 메모리 보관본과 대조한다). unix 권한은 0600 —
+    /// 이 파일을 읽을 수 있는 범위가 곧 "오퍼레이터(사람) 세션"의 범위다.
+    #[test]
+    fn operator_token_is_issued_to_state_dir_owner_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "EZERagent-optoken-{}-{}",
+            std::process::id(),
+            now_epoch() as u64
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let daemon = Daemon::new(dir.join("EZERagentd.sock"));
+        let tok = daemon.operator_token.clone().expect("토큰 발급");
+        assert_eq!(tok.len(), 64, "32바이트 hex = 64자여야 한다: {}", tok.len());
+        assert!(tok.chars().all(|c| c.is_ascii_hexdigit()), "hex 가 아니다: {tok}");
+
+        let path = dir.join("operator.token");
+        let on_disk = std::fs::read_to_string(&path).expect("operator.token 읽기");
+        assert_eq!(on_disk, tok, "파일과 메모리 보관본이 다르다 — GUI 첨부가 영구 불일치한다");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "0600 이 아니다: {mode:o}");
+        }
+
+        // 재기동은 새 토큰으로 덮어쓴다 — 파일이 구 값으로 남으면 GUI 가 맞지 않는 값을 보낸다.
+        let daemon2 = Daemon::new(dir.join("EZERagentd.sock"));
+        let tok2 = daemon2.operator_token.clone().expect("재발급");
+        assert_ne!(tok2, tok, "재기동인데 같은 토큰이 나왔다");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("재독"), tok2,
+            "재기동 뒤 파일이 새 값으로 덮이지 않았다"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ── RC-13 회귀 핀(agy 요구): Windows 부서 상태 격리 슬러그 ──
