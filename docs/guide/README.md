@@ -13,7 +13,7 @@ Vercel 프로젝트가 **이 저장소에 git 연결돼 있지 않다.** 따라�
 아니라 **원본을 버전 관리 아래 두는 것**이다(종전에는 사본이 Vercel 에만 있어, 고치려면
 라이브 페이지를 되받아 와야 했다).
 
-배포는 둘 중 하나로 한다.
+배포는 아래 셋 중 하나로 한다.
 
 1. **Vercel CLI** (사람이 손으로 할 때)
    ```bash
@@ -26,6 +26,23 @@ Vercel 프로젝트가 **이 저장소에 git 연결돼 있지 않다.** 따라�
 2. **Vercel API** (에이전트 세션에서 수행한 방식)
    `POST /v13/deployments` 에 `project=ezer-guide`, `target=production`,
    `files=[{file:"index.html", encoding:"utf-8", data:<본문>}]` 로 인라인 전송.
+
+3. **Vercel API + 빌드 단계에서 원본 받아오기** (2026-12-25 부터 쓰는 방식 — 권장)
+   본문을 인라인으로 옮겨 적지 않는다. 배포에는 작은 파일 둘만 싣고, 빌드가 **main 에 올라간
+   커밋의 원본을 직접 받아 SHA-256 으로 대조**한다(저장소가 공개라 가능). 해시가 다르면 빌드가
+   실패해 공개 페이지는 바뀌지 않는다.
+   - `vercel.json`: `{"buildCommand": "sh build.sh", "outputDirectory": "public"}`
+     (배포 한 건에만 적용된다 — 프로젝트 설정은 건드리지 않는다)
+   - `build.sh`:
+     ```sh
+     set -eu
+     mkdir -p public
+     curl -fsSL "https://raw.githubusercontent.com/choijinyi/Ezer/<커밋 SHA>/docs/guide/index.html" -o public/index.html
+     echo "<sha256>  public/index.html" | sha256sum -c -
+     ```
+   `<커밋 SHA>` 는 main 에 올라간 커밋, `<sha256>` 은 `sha256sum docs/guide/index.html` 값이다.
+   먼저 `target` 없이(미리보기) 올려 빌드 로그의 `public/index.html: OK` 를 보고, 같은 파일로
+   `target=production` 을 올린다. 2번(인라인)은 58KB 본문을 옮겨 적다 틀리기 쉬워 예비로만 둔다.
 
 배포 뒤에는 **라이브 페이지를 되받아 이 파일과 전문 대조**하라 — 인라인 전송은 전사
 오류가 끼기 쉬운 경로다(과거 1건 발생·수정).
