@@ -346,6 +346,10 @@ enum Command {
     Run {
         #[arg(long)]
         surface: Option<String>,
+        /// 호환용 — run 은 언제나 scoped 다(새 프로세스 그룹 + 원장 등록). 지침·문서가 써 온
+        /// `run --scoped -- …` 표기를 받아들이기만 하고, 있든 없든 동작은 같다.
+        #[arg(long)]
+        scoped: bool,
         /// Command and arguments (after --)
         #[arg(required = true, last = true)]
         command: Vec<String>,
@@ -2153,7 +2157,7 @@ fn run(command: Command) -> i32 {
             .ok_or_else(|| format!("invalid surface ref: {surface}"))
             .and_then(attach),
 
-        Command::Run { surface, command } => {
+        Command::Run { surface, command, scoped: _ } => {
             // 자식의 종료 코드를 그대로 프로세스 exit code로 전달
             return match run_scoped(surface, command) {
                 Ok(code) => code,
@@ -8652,6 +8656,26 @@ extern "C" fn scoped_cleanup_handler(sig: libc::c_int) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 지침·문서 13곳이 `run --scoped -- …` 로 안내한다 — 파서가 그 표기를 거부하면
+    /// 워커가 지침대로 띄운 서버가 인자 오류로 죽는다. 플래그는 받아들이기만 한다.
+    #[test]
+    fn run_accepts_scoped_as_a_compat_flag() {
+        for argv in [
+            vec!["EZERagent", "run", "--scoped", "--", "python3", "-m", "http.server"],
+            vec!["EZERagent", "run", "--", "python3", "-m", "http.server"],
+            vec!["EZERagent", "run", "--scoped", "--surface", "surface:1", "--", "python3", "-m", "http.server"],
+        ] {
+            let cli = Cli::try_parse_from(argv.clone())
+                .unwrap_or_else(|e| panic!("{argv:?} 가 거부됐다: {e}"));
+            match cli.command {
+                Command::Run { command, .. } => {
+                    assert_eq!(command, vec!["python3", "-m", "http.server"])
+                }
+                _ => panic!("{argv:?} 가 run 으로 읽히지 않았다"),
+            }
+        }
+    }
 
     // ★루트 cwd 교정(2026-07-15 실사고): 루트류는 home으로, 정상 경로는 불변.
     #[test]

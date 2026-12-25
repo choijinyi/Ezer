@@ -29,6 +29,7 @@
 ```bash
 EZERagent boot                                        # 4종 의무 노드 부트(CSO·worker·agy·codex+grok 선택)
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_orchestra.py" check   # 4종 생존 결정론 확인
+EZERagent agent-detect [--json]                       # 어댑터별 "지금 기동 가능한가" — boot 가 건너뛸지 정할 때와 같은 판정(데몬 불필요). 대체 명령으로 넘어갔으면 근거에 밝힌다
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_orchestra.py" task-prompt --task "<T>" --scope "<범위>" --success "<기준>"  # 위임 티켓 (워커 생존 게이트 + 절대 강조 4규칙 자동 주입)
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_orchestra.py" gate-status --task "<T>"   # 자율주행 축1 — 게이트 4자 수렴 결정론 판정 (CONVERGED=다음 단계 자동 착수)
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_orchestra.py" next-action                # 자율주행 축3 — 다음 액션 큐 결정론 추출 (빈 큐=정지·오너 보고)
@@ -39,10 +40,19 @@ python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_radio.py" se
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_radio.py" inbox --role <역할> --ack             # 미확인 멘션 확인(수동 조회 — 자동 주입과 별개)
 EZERagent send-key --to master Return                 # 전송 확정 (send 후 필수)
 EZERagent send --queued --to worker "..."             # 대상이 조용할 때 자동 Return 배달 (send-key 불필요·타이핑 가드 안전)
+EZERagent set-title "빌드 담당"                       # 창 제목 바꾸기 — 인자 없이 부르면 자기 좌석(""=자동 제목 복귀). 남의 좌석은 master 만(--to·--surface)
 EZERagent status --json                               # 전 노드 1콜 스냅샷 (주기적 능동 점검·폴링 대체)
+EZERagent usage-accounts [--json]                     # 계정 단위 사용 한도(5h·7d) — 떠 있는 좌석의 관측을 계정별로 묶음. max_used_pct 로 자원 게이트(지난 창은 expired 로 빠진다)
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_report.py"   # 진행% 결정론 산출 (5분 주기 주인님 보고)
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_route.py" --request "<요청>"  # 3단 사고 라우팅 (slow>deliberate>fast)
 python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_memory.py" add --type <t> --name <slug> --desc "..." --body "..."  # 장기기억 증류 (원자적·색인 동기 — MEMORY.md 손편집 금지)
+python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_prereg.py" seal <record.json>   # 사전등록 — 성공 기준을 일 시작 전에 봉인(재봉인 거부·사슬 검증). 끝난 뒤 기준을 고치는 길을 막는다
+python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_evidence.py" generate --files <근거...> --out <m.json>   # 근거 매니페스트 — 인용 파일의 존재·SHA-256 봉인(check 로 뒤에 대조·fail-closed)
+python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_factcheck.py" check <보고서.md> --manifest <m.json>   # 주장 팩트체크 게이트 — [주장|판정|근거] 표. 근거 없는 통과·남은 미통과 차단(0 통과 2 차단 3 불완결)
+python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_waiver.py" issue --rule <규칙> --reason "..." --approver <master|owner> --expiry <YYYY-MM-DD> --remediation "..."   # 만료형 예외 — 게이트를 조용히 끄지 말고 기록으로(최대 30일·고위험은 owner·check 로 유효성 조회)
+python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_decision.py" validate --file <DECISION.txt> --record   # 사람의 결정을 추측 없이 받아 적기 — [DECISION]…[/DECISION] 블록. 빈 칸은 채우지 않고 보고(exit 2)·check-transcript 로 문서 전사를 원문과 대조
+python3 "${EZERAGENT_PACK_DIR:-$HOME/.EZERagent/pack}/bin/EZERagent_overseer.py" ledger --tail 5   # 감독 점검기 — 데몬이 10분마다 좌석을 기록만 보고 판정(멈춤·거짓 보고). 발견은 `[감독 …]` 한 줄로 대표에게, 대표 건은 한 단계 위로. show --finding <번호> 로 증거
+EZERagent launch-agent --role overseer --agent claude   # 감독관 좌석(선택 — 의무 노드 아님·Haiku 고정·보기 전용). 코드가 정하지 못한 관찰(행)을 읽고 등급만 적는다
 nlm login                                       # NotebookLM SOT 인증 (사람 단계 — 설치·MCP 등록은 preflight --fix가 자동, C20)
 EZERagent feed push --wait --title "..." --body "..." # 승인 요청 (0=allow 2=deny 3=timeout)
 EZERagent events --reconnect                          # push 구독 (폴링 금지)
