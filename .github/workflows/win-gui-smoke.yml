@@ -1,7 +1,8 @@
 name: win-gui-smoke (diagnostic)
 
-# 진단용 — 발행된 Windows 설치본을 깨끗한 러너에 조용히 설치하고 GUI(EZERagent-app.exe)가
-# 실제로 뜨는지 본다. windows-build.yml 의 스모크는 데몬·CLI·PTY 만 보고 GUI 기동은 보지 않는다.
+# 진단용 — 발행된 Windows 설치본을 깨끗한 러너에서 "더블클릭한 것처럼"(조용한 설치 /S 가 아니라
+# 마법사 모드로) 띄워 설치 마법사 창이 실제로 나타나는지 본다.
+# 보고된 증상: "Windows의 PC 보호"에서 실행을 누른 뒤 설치 마법사가 나오지 않는다.
 # 이 파일이 바뀐 push 에서만 돈다(작업 브랜치 한정). main 에는 넣지 않는다.
 
 on:
@@ -13,14 +14,18 @@ permissions:
   contents: read
 
 jobs:
-  smoke:
+  wizard:
     strategy:
       fail-fast: false
       matrix:
-        version: ['0.13.24']
-        from: ['none', '0.13.22', '0.13.23']
+        include:
+          - { version: '0.13.24', prior: 'none' }
+          - { version: '0.13.22', prior: 'none' }
+          - { version: '0.13.24', prior: '0.13.22' }
+          - { version: '0.13.24', prior: '0.13.23' }
+          - { version: '0.13.24', prior: '0.13.24' }
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: 발행된 설치본 내려받기
         shell: pwsh
@@ -28,59 +33,53 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $v = '${{ matrix.version }}'
-          gh release download "v$v" --repo '${{ github.repository }}' --pattern "EZERagent_${v}_x64-setup.exe" --output setup.exe
-          Write-Host ("sha256={0} size={1}" -f (Get-FileHash setup.exe -Algorithm SHA256).Hash, (Get-Item setup.exe).Length)
+          gh release download "v$v" --repo '${{ github.repository }}' --pattern "EZERagent_${v}_x64-setup.exe"
+          Get-ChildItem *.exe | ForEach-Object { Write-Host ("{0} sha256={1} size={2}" -f $_.Name, (Get-FileHash $_ -Algorithm SHA256).Hash, $_.Length) }
 
-      - name: 환경 (OS · WebView2 런타임 · VC 런타임)
-        shell: pwsh
-        run: |
-          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber | Format-List
-          foreach ($k in 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
-                         'HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}') {
-            $p = Get-ItemProperty -Path $k -ErrorAction SilentlyContinue
-            Write-Host ("WebView2 {0} => {1}" -f $k, $(if ($p) { $p.pv } else { '(없음)' }))
-          }
-          Write-Host ("vcruntime140.dll in System32: {0}" -f (Test-Path "$env:WINDIR\System32\vcruntime140.dll"))
-
-      - name: (업그레이드 시나리오) 이전 버전을 먼저 설치하고 띄워 둔다
-        if: matrix.from != 'none'
+      - name: (이전 설치가 있는 PC 재현) 이전 버전을 설치하고 띄워 둔다
+        if: matrix.prior != 'none'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $v = '${{ matrix.from }}'
-          gh release download "v$v" --repo '${{ github.repository }}' --pattern "EZERagent_${v}_x64-setup.exe" --output old-setup.exe
-          $p = Start-Process -FilePath .\old-setup.exe -ArgumentList '/S' -PassThru -Wait
-          Write-Host "old installer exit=$($p.ExitCode)"
+          $v = '${{ matrix.prior }}'
+          New-Item -ItemType Directory -Force prior | Out-Null
+          gh release download "v$v" --repo '${{ github.repository }}' --pattern "EZERagent_${v}_x64-setup.exe" --dir prior
+          $old = Get-ChildItem prior\*.exe | Select-Object -First 1
+          $p = Start-Process -FilePath $old.FullName -ArgumentList '/S' -PassThru -Wait
+          Write-Host "prior installer exit=$($p.ExitCode)"
           Start-Sleep -Seconds 5
           $app = Get-ChildItem "$env:LOCALAPPDATA" -Recurse -Filter EZERagent-app.exe -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $app) { throw "이전 버전 설치 후 EZERagent-app.exe 를 못 찾음" }
           Start-Process -FilePath $app.FullName
           Start-Sleep -Seconds 30
-          Write-Host "=== 이전 버전이 떠 있는 상태 ==="
-          Get-Process -Name 'EZERagent*' -ErrorAction SilentlyContinue | Select-Object Name, Id, MainWindowTitle, Path | Format-Table -AutoSize | Out-String -Width 300 | Write-Host
-          & (Join-Path $app.Directory.FullName 'EZERagent.exe') status --json 2>&1 | Select-String 'build_id' | Select-Object -First 1
-          Write-Host "(이 상태에서 새 설치본을 덮어 설치한다 — 사용자의 업그레이드와 같은 조건)"
+          Get-Process -Name 'EZERagent*' -ErrorAction SilentlyContinue | Select-Object Name, Id, MainWindowTitle | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
 
-      - name: 조용히 설치
-        shell: pwsh
-        run: |
-          $p = Start-Process -FilePath .\setup.exe -ArgumentList '/S' -PassThru -Wait
-          Write-Host "installer exit=$($p.ExitCode)"
-          Start-Sleep -Seconds 5
-          $app = Get-ChildItem "$env:LOCALAPPDATA" -Recurse -Filter EZERagent-app.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $app) { throw "설치 후 EZERagent-app.exe 를 못 찾음" }
-          Write-Host "install dir: $($app.Directory.FullName)"
-          Get-ChildItem $app.Directory.FullName | Select-Object Name, Length | Format-Table -AutoSize
-          Write-Host "=== 덮어 설치 직후 살아 있는 프로세스 ==="
-          Get-Process -Name 'EZERagent*' -ErrorAction SilentlyContinue | Select-Object Name, Id, MainWindowTitle, Path | Format-Table -AutoSize | Out-String -Width 300 | Write-Host
-          "APPDIR=$($app.Directory.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: GUI 기동 관찰 (60초)
+      - name: 설치 마법사를 띄우고 관찰 (150초)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          Add-Type @"
+          using System; using System.Text; using System.Collections.Generic; using System.Runtime.InteropServices;
+          public static class Win {
+            public delegate bool EnumProc(IntPtr h, IntPtr l);
+            [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc p, IntPtr l);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+            [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            public static List<string> List() {
+              var r = new List<string>();
+              EnumWindows((h, l) => {
+                var t = new StringBuilder(300); var c = new StringBuilder(100); uint pid;
+                GetWindowText(h, t, 300); GetClassName(h, c, 100); GetWindowThreadProcessId(h, out pid);
+                r.Add(pid + "|" + (IsWindowVisible(h) ? "visible" : "hidden") + "|" + c + "|" + t);
+                return true; }, IntPtr.Zero);
+              return r;
+            }
+          }
+          "@
           function Shot($name) {
             try {
               $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
@@ -90,49 +89,45 @@ jobs:
               $bmp.Save((Join-Path (Resolve-Path out) $name)); $g.Dispose(); $bmp.Dispose()
             } catch { Write-Host "screenshot failed: $_" }
           }
+          $setup = Get-ChildItem .\*-setup.exe | Select-Object -First 1
           $since = Get-Date
-          $exe = Join-Path $env:APPDIR 'EZERagent-app.exe'
-          $proc = Start-Process -FilePath $exe -PassThru -RedirectStandardOutput out\app.out -RedirectStandardError out\app.err
-          Write-Host "started pid=$($proc.Id)"
-          $alive = $true
-          foreach ($t in 5, 10, 20, 30, 45, 60) {
-            while (((Get-Date) - $since).TotalSeconds -lt $t) { Start-Sleep -Milliseconds 500 }
+          # 인자 없이 = 더블클릭과 같은 마법사 모드
+          $proc = Start-Process -FilePath $setup.FullName -PassThru
+          Write-Host "started $($setup.Name) pid=$($proc.Id)"
+          $firstWizard = $null
+          foreach ($t in 2, 5, 10, 15, 20, 30, 45, 60, 90, 120, 150) {
+            while (((Get-Date) - $since).TotalSeconds -lt $t) { Start-Sleep -Milliseconds 300 }
             $proc.Refresh()
-            $rows = Get-Process -Name 'EZERagent*' -ErrorAction SilentlyContinue |
-              Select-Object Name, Id, Responding, MainWindowTitle, Path
-            Write-Host "--- t=${t}s  app.HasExited=$($proc.HasExited)$(if ($proc.HasExited) { "  exit=$($proc.ExitCode)" })"
-            $rows | Format-Table -AutoSize | Out-String -Width 300 | Write-Host
-            if ($t -in 20, 60) { Shot "shot-${t}s.png" }
-            if ($proc.HasExited) { $alive = $false }
+            $setupPids = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -like '*setup*' -or $_.ParentProcessId -eq $proc.Id } | ForEach-Object { $_.ProcessId })
+            $wins = [Win]::List() | Where-Object { $p = [int]($_.Split('|')[0]); ($setupPids -contains $p) -or ($p -eq $proc.Id) }
+            $vis = @($wins | Where-Object { $_ -match '\|visible\|' -and ($_.Split('|')[3]).Length -gt 0 })
+            Write-Host "--- t=${t}s  setup.HasExited=$($proc.HasExited)$(if ($proc.HasExited) { "  exit=$($proc.ExitCode)" })  visibleWindows=$($vis.Count)"
+            $wins | ForEach-Object { Write-Host "    $_" }
+            if (-not $firstWizard -and $vis.Count -gt 0) { $firstWizard = $t }
+            if ($t -in 5, 20, 60, 150) { Shot "wizard-${t}s.png" }
           }
-          Write-Host "=== app stderr ==="; Get-Content out\app.err -ErrorAction SilentlyContinue | Select-Object -Last 80
-          Write-Host "=== app stdout ==="; Get-Content out\app.out -ErrorAction SilentlyContinue | Select-Object -Last 40
-          Write-Host "=== CLI status ==="
-          & (Join-Path $env:APPDIR 'EZERagent.exe') status --json 2>&1 | Select-Object -First 5
-          Write-Host "cli exit=$LASTEXITCODE"
+          Write-Host "=== 설치 관련 프로세스 ==="
+          Get-CimInstance Win32_Process | Where-Object { $_.Name -like '*setup*' -or $_.Name -like 'EZERagent*' -or $_.Name -like 'taskkill*' -or $_.Name -like 'powershell*' -and $_.ParentProcessId -eq $proc.Id } |
+            Select-Object Name, ProcessId, ParentProcessId, @{n='Cmd'; e={ if ($_.CommandLine) { $_.CommandLine.Substring(0, [Math]::Min(160, $_.CommandLine.Length)) } }} |
+            Format-Table -AutoSize | Out-String -Width 300 | Write-Host
           Write-Host "=== 응용 프로그램 이벤트 로그 (오류) ==="
           Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 1, 2; StartTime = $since.AddMinutes(-1) } -ErrorAction SilentlyContinue |
-            Where-Object { $_.Message -match 'EZERagent|WebView2|msedgewebview2' } |
-            Select-Object TimeCreated, Id, ProviderName, @{n='Msg'; e={$_.Message.Substring(0, [Math]::Min(900, $_.Message.Length))}} |
+            Select-Object TimeCreated, Id, ProviderName, @{n='Msg'; e={$_.Message.Substring(0, [Math]::Min(700, $_.Message.Length))}} |
             Format-List | Out-String | Write-Host
-          Write-Host "=== 임시 폴더 로그 ==="
-          Get-ChildItem $env:TEMP -Filter 'EZERagent*' -ErrorAction SilentlyContinue | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Host
-          $win = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle }
-          "ALIVE=$alive" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "HASWINDOW=$([bool]$win)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "RESULT version=${{ matrix.version }} from=${{ matrix.from }} alive=$alive window=$([bool]$win) title='$($win.MainWindowTitle)'"
+          "FIRSTWIZARD=$firstWizard" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "RESULT version=${{ matrix.version }} prior=${{ matrix.prior }} firstVisibleWindowAt=${firstWizard}s"
+          Get-Process | Where-Object { $_.Name -like '*setup*' } | Stop-Process -Force -ErrorAction SilentlyContinue
 
       - name: 산출물 올리기
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: win-gui-smoke-${{ matrix.version }}-from-${{ matrix.from }}
+          name: wizard-${{ matrix.version }}-prior-${{ matrix.prior }}
           path: out/
           if-no-files-found: warn
 
       - name: 판정
         shell: pwsh
         run: |
-          if ($env:ALIVE -ne 'True') { throw "GUI 프로세스가 60초 안에 종료됐다" }
-          if ($env:HASWINDOW -ne 'True') { throw "GUI 프로세스는 살아 있으나 창이 없다" }
-          Write-Host "OK: GUI 가 떠 있고 창이 있다"
+          if (-not $env:FIRSTWIZARD) { throw "150초 동안 설치 마법사 창이 나타나지 않았다" }
+          Write-Host "OK: 설치 마법사 창이 ${env:FIRSTWIZARD}초 시점에 보였다"
