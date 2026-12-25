@@ -17,7 +17,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ['0.13.22', '0.13.24']
+        version: ['0.13.24']
+        from: ['none', '0.13.22', '0.13.23']
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -41,6 +42,26 @@ jobs:
           }
           Write-Host ("vcruntime140.dll in System32: {0}" -f (Test-Path "$env:WINDIR\System32\vcruntime140.dll"))
 
+      - name: (업그레이드 시나리오) 이전 버전을 먼저 설치하고 띄워 둔다
+        if: matrix.from != 'none'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = '${{ matrix.from }}'
+          gh release download "v$v" --repo '${{ github.repository }}' --pattern "EZERagent_${v}_x64-setup.exe" --output old-setup.exe
+          $p = Start-Process -FilePath .\old-setup.exe -ArgumentList '/S' -PassThru -Wait
+          Write-Host "old installer exit=$($p.ExitCode)"
+          Start-Sleep -Seconds 5
+          $app = Get-ChildItem "$env:LOCALAPPDATA" -Recurse -Filter EZERagent-app.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $app) { throw "이전 버전 설치 후 EZERagent-app.exe 를 못 찾음" }
+          Start-Process -FilePath $app.FullName
+          Start-Sleep -Seconds 30
+          Write-Host "=== 이전 버전이 떠 있는 상태 ==="
+          Get-Process -Name 'EZERagent*' -ErrorAction SilentlyContinue | Select-Object Name, Id, MainWindowTitle, Path | Format-Table -AutoSize | Out-String -Width 300 | Write-Host
+          & (Join-Path $app.Directory.FullName 'EZERagent.exe') status --json 2>&1 | Select-String 'build_id' | Select-Object -First 1
+          Write-Host "(이 상태에서 새 설치본을 덮어 설치한다 — 사용자의 업그레이드와 같은 조건)"
+
       - name: 조용히 설치
         shell: pwsh
         run: |
@@ -51,6 +72,8 @@ jobs:
           if (-not $app) { throw "설치 후 EZERagent-app.exe 를 못 찾음" }
           Write-Host "install dir: $($app.Directory.FullName)"
           Get-ChildItem $app.Directory.FullName | Select-Object Name, Length | Format-Table -AutoSize
+          Write-Host "=== 덮어 설치 직후 살아 있는 프로세스 ==="
+          Get-Process -Name 'EZERagent*' -ErrorAction SilentlyContinue | Select-Object Name, Id, MainWindowTitle, Path | Format-Table -AutoSize | Out-String -Width 300 | Write-Host
           "APPDIR=$($app.Directory.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: GUI 기동 관찰 (60초)
@@ -75,10 +98,10 @@ jobs:
           foreach ($t in 5, 10, 20, 30, 45, 60) {
             while (((Get-Date) - $since).TotalSeconds -lt $t) { Start-Sleep -Milliseconds 500 }
             $proc.Refresh()
-            $rows = Get-Process -Name 'EZERagent*', 'msedgewebview2' -ErrorAction SilentlyContinue |
-              Select-Object Name, Id, Responding, MainWindowTitle, @{n='MemMB'; e={[math]::Round($_.WorkingSet64 / 1MB)}}
+            $rows = Get-Process -Name 'EZERagent*' -ErrorAction SilentlyContinue |
+              Select-Object Name, Id, Responding, MainWindowTitle, Path
             Write-Host "--- t=${t}s  app.HasExited=$($proc.HasExited)$(if ($proc.HasExited) { "  exit=$($proc.ExitCode)" })"
-            $rows | Format-Table -AutoSize | Out-String | Write-Host
+            $rows | Format-Table -AutoSize | Out-String -Width 300 | Write-Host
             if ($t -in 20, 60) { Shot "shot-${t}s.png" }
             if ($proc.HasExited) { $alive = $false }
           }
@@ -94,16 +117,16 @@ jobs:
             Format-List | Out-String | Write-Host
           Write-Host "=== 임시 폴더 로그 ==="
           Get-ChildItem $env:TEMP -Filter 'EZERagent*' -ErrorAction SilentlyContinue | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Host
-          $win = Get-Process -Name 'EZERagent-app' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle }
+          $win = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle }
           "ALIVE=$alive" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "HASWINDOW=$([bool]$win)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "RESULT version=${{ matrix.version }} alive=$alive window=$([bool]$win) title='$($win.MainWindowTitle)'"
+          Write-Host "RESULT version=${{ matrix.version }} from=${{ matrix.from }} alive=$alive window=$([bool]$win) title='$($win.MainWindowTitle)'"
 
       - name: 산출물 올리기
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: win-gui-smoke-${{ matrix.version }}
+          name: win-gui-smoke-${{ matrix.version }}-from-${{ matrix.from }}
           path: out/
           if-no-files-found: warn
 
