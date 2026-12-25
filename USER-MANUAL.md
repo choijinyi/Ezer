@@ -661,6 +661,7 @@ todo.updated   approval.request   approval.stalled   master.deadman   osc.notify
 | 팩 업데이트가 거부됨 | 정상일 수 있음 — 서명·신선도·replay 검증은 fail-closed. `EZERagent pack-update --dry-run`·`EZERagent doctor`로 원인 확인 |
 | 노드에 메시지가 안 들어감 | 타이핑 가드(사람 입력 직후 3초)·ACL(`acl.denied` 이벤트)·kill-switch(`EZERagent gate-check`) 순서로 확인 |
 | Windows SmartScreen 경고 | 현재 Authenticode 미서명 — "추가 정보→실행" |
+| Windows에서 "실행"을 눌러도 설치 마법사가 안 뜸 | 백신(V3 등)이 미서명 설치 파일을 막은 것 — 백신의 차단 기록에서 설치 파일을 허용(예외)한 뒤 다시 실행. 이미 설치돼 있으면 앱의 **업데이트** 버튼으로 갱신(설치 파일 불필요) |
 
 **알려진 한계** (정직성 규약 — 숨기지 않습니다)
 

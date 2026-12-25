@@ -293,7 +293,7 @@
   <div class="wrap">
     <span class="eyebrow">1단계</span>
     <h2>먼저 내 컴퓨터에 맞는 것을 받으세요</h2>
-    <p class="lede">현재 최신 버전은 <b id="ver-label">v0.13.19</b>입니다. 셋 중 <b>하나만</b> 받으시면 됩니다.</p>
+    <p class="lede">현재 최신 버전은 <b id="ver-label">v0.13.24</b>입니다. 셋 중 <b>하나만</b> 받으시면 됩니다.</p>
 
     <div class="note">
       <p><b>파일이 좀 큽니다 — 이유가 있습니다.</b> <b>책 만들기 기능</b>이 들어 있습니다.
@@ -307,22 +307,22 @@
       <div class="dl-card primary">
         <div class="dl-os"><span class="ic">🪟</span> 윈도우</div>
         <div class="dl-for">일반적인 노트북·데스크톱 대부분이 여기에 해당합니다. 삼성·LG·HP·레노버 등.</div>
-        <a class="dl-btn" id="dl-win" href="https://github.com/choijinyi/Ezer/releases/download/v0.13.19/EZERagent_0.13.19_x64-setup.exe">윈도우용 내려받기</a>
-        <div class="dl-size" id="sz-win">EZERagent_0.13.19_x64-setup.exe · 약 237MB</div>
+        <a class="dl-btn" id="dl-win" href="https://github.com/choijinyi/Ezer/releases/download/v0.13.24/EZERagent_0.13.24_x64-setup.exe">윈도우용 내려받기</a>
+        <div class="dl-size" id="sz-win">EZERagent_0.13.24_x64-setup.exe · 약 238MB</div>
       </div>
 
       <div class="dl-card">
         <div class="dl-os"><span class="ic">🍎</span> 맥 (M1 이후)</div>
         <div class="dl-for">2020년 말 이후 나온 맥북·아이맥·맥미니. 대부분의 최신 맥이 여기입니다.</div>
-        <a class="dl-btn" id="dl-arm" href="https://github.com/choijinyi/Ezer/releases/download/v0.13.19/EZERagent_0.13.19_aarch64.dmg">맥(M1~)용 내려받기</a>
-        <div class="dl-size" id="sz-arm">EZERagent_0.13.19_aarch64.dmg · 약 363MB</div>
+        <a class="dl-btn" id="dl-arm" href="https://github.com/choijinyi/Ezer/releases/download/v0.13.24/EZERagent_0.13.24_aarch64.dmg">맥(M1~)용 내려받기</a>
+        <div class="dl-size" id="sz-arm">EZERagent_0.13.24_aarch64.dmg · 약 359MB</div>
       </div>
 
       <div class="dl-card">
         <div class="dl-os"><span class="ic">🍎</span> 맥 (인텔)</div>
         <div class="dl-for">2020년 이전에 구입한 맥. 아래 방법으로 확인할 수 있습니다.</div>
-        <a class="dl-btn ghost" id="dl-x64" href="https://github.com/choijinyi/Ezer/releases/download/v0.13.19/EZERagent_0.13.19_x64.dmg">맥(인텔)용 내려받기</a>
-        <div class="dl-size" id="sz-x64">EZERagent_0.13.19_x64.dmg · 약 365MB</div>
+        <a class="dl-btn ghost" id="dl-x64" href="https://github.com/choijinyi/Ezer/releases/download/v0.13.24/EZERagent_0.13.24_x64.dmg">맥(인텔)용 내려받기</a>
+        <div class="dl-size" id="sz-x64">EZERagent_0.13.24_x64.dmg · 약 373MB</div>
       </div>
     </div>
 
@@ -428,6 +428,8 @@
       <li><b>파란 경고창이 뜹니다.</b> “Windows의 PC 보호” — 놀라지 마세요.
         <b>추가 정보</b>를 누르고 <b>실행</b>을 누르시면 됩니다.
         (아래 <a href="#trouble">문제 해결</a>에 이 창이 왜 뜨는지 적어 두었습니다.)</li>
+      <li><b>실행을 눌렀는데 설치 창이 안 뜨면</b> 백신 프로그램(V3 등)이 막은 것입니다.
+        <a href="#trouble">문제 해결</a>의 “실행을 눌렀는데 설치 창이 안 떠요”를 보세요.</li>
       <li><b>다음</b>을 눌러 설치를 마칩니다.</li>
       <li>바탕화면에 생긴 아이콘을 두 번 누릅니다. <b>첫 실행은 30초쯤</b> 걸립니다.</li>
     </ol>
@@ -755,6 +757,20 @@ EZERagent pause / resume      # 전체 정지·재개</code></pre>
     </details>
 
     <details>
+      <summary>실행을 눌렀는데 설치 창이 안 떠요 (윈도우)</summary>
+      <div class="details-body">
+        <p><b>백신 프로그램이 설치 파일을 막은 것입니다.</b> V3 같은 백신은 코드 서명이 없는 설치 파일을
+        알림 없이 막기도 합니다. 파란 경고창에서 <b>실행</b>을 눌러도 아무 일도 일어나지 않으면 이 경우입니다.</p>
+        <p>백신의 <b>차단(진단) 기록</b>을 열어 <b>EZERagent … setup.exe</b>를 찾고,
+        <b>허용</b>(예외)으로 지정한 뒤 설치 파일을 다시 실행하세요.
+        파일은 반드시 이 페이지의 내려받기 버튼으로 받은 것이어야 합니다.</p>
+        <p><b>이미 에제르를 쓰고 계시다면</b> 설치 파일을 받을 필요가 없습니다.
+        화면 위쪽 <b>업데이트</b> 표시를 누르면 프로그램이 알아서 새 버전으로 바꿉니다.</p>
+        <p class="muted">파란 경고창과 원인이 같습니다 — 유료 코드 서명 인증서를 아직 붙이지 않아서입니다. 프로그램 문제가 아닙니다.</p>
+      </div>
+    </details>
+
+    <details>
       <summary>“손상되었기 때문에 열 수 없습니다” (맥)</summary>
       <div class="details-body">
         <p><b>파일이 망가진 게 아닙니다.</b> 0.13.14 버전부터 고쳐졌으니 최신 버전을 다시 받으시면 됩니다.</p>
@@ -988,7 +1004,7 @@ EZERagent schedule remove owner-progress-report-15min</code></pre>
 <footer>
   <div class="wrap">
     <div>
-      <p><b style="color:var(--ink); font-size:16px">에제르 (EZERagent) <span id="ver-foot">v0.13.19</span></b></p>
+      <p><b style="color:var(--ink); font-size:16px">에제르 (EZERagent) <span id="ver-foot">v0.13.24</span></b></p>
       <p>사람이 하는 일을 곁에서 돕는 조력자</p>
       <p>MIT 라이선스 · 오픈소스 · 문의 <a href="mailto:ezer.agent@gmail.com">ezer.agent@gmail.com</a></p>
     </div>
@@ -1008,7 +1024,7 @@ EZERagent schedule remove owner-progress-report-15min</code></pre>
 // 최신 릴리스를 GitHub API에서 읽어 버전 표기와 내려받기 링크를 자동으로 채운다.
 // 새 버전을 낼 때마다 이 페이지를 고치지 않아도 되도록 하기 위함 — 실패하면 아래 폴백이 그대로 남는다.
 (function () {
-  var FALLBACK = { tag: 'v0.13.19', label: 'v0.13.19' };
+  var FALLBACK = { tag: 'v0.13.24', label: 'v0.13.24' };
   var SLOTS = [
     { id: 'win', btn: 'dl-win', size: 'sz-win', match: /x64-setup\.exe$/ },
     { id: 'arm', btn: 'dl-arm', size: 'sz-arm', match: /aarch64\.dmg$/ },
